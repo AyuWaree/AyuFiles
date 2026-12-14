@@ -1,5 +1,7 @@
 package com.ayuware.filemanager.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.DriveFileMove
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.automirrored.outlined.NoteAdd
 import androidx.compose.material.icons.automirrored.outlined.Sort
@@ -34,7 +37,6 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.BookmarkBorder
-import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Cloud
@@ -45,20 +47,26 @@ import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PhoneAndroid
+import androidx.compose.material.icons.outlined.PieChart
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.Usb
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material.icons.outlined.WifiTethering
 import androidx.compose.material3.Badge
@@ -109,18 +117,26 @@ import com.ayuware.filemanager.model.ClipboardOperation
 import com.ayuware.filemanager.model.FileCategory
 import com.ayuware.filemanager.model.FileItem
 import com.ayuware.filemanager.model.FileLocation
+import com.ayuware.filemanager.model.RemoteProfile
 import com.ayuware.filemanager.model.RemoteProtocol
 import com.ayuware.filemanager.model.SourceType
 import com.ayuware.filemanager.ui.MainViewModel
 import com.ayuware.filemanager.ui.ScreenRoute
 import com.ayuware.filemanager.ui.TabContentState
+import com.ayuware.filemanager.ui.components.BatchRenameDialog
+import com.ayuware.filemanager.ui.components.CreateSymlinkDialog
 import com.ayuware.filemanager.ui.components.DeleteConfirmDialog
+import com.ayuware.filemanager.ui.components.FileConflictDialog
+import com.ayuware.filemanager.ui.components.FolderUsageDialog
 import com.ayuware.filemanager.ui.components.NewTabDialog
 import com.ayuware.filemanager.ui.components.PermissionsDialog
 import com.ayuware.filemanager.ui.components.PropertiesDialog
 import com.ayuware.filemanager.ui.components.SortDialog
+import com.ayuware.filemanager.ui.components.SyncPreviewDialog
+import com.ayuware.filemanager.ui.components.SyncTargetPickerDialog
 import com.ayuware.filemanager.ui.components.TextInputDialog
 import com.ayuware.filemanager.ui.components.TransferProgressDialog
+import com.ayuware.filemanager.ui.components.TransferToTabDialog
 import com.ayuware.filemanager.ui.theme.AyuColors
 import com.ayuware.filemanager.util.FileOpenHelper
 import com.ayuware.filemanager.util.FormatUtils
@@ -140,6 +156,9 @@ fun BrowserScreen(vm: MainViewModel) {
     val selectedPaths by vm.selectedPaths.collectAsState()
     val clipboard by vm.clipboard.collectAsState()
     val transferProgress by vm.transferProgress.collectAsState()
+    val activeConflict by vm.activeConflict.collectAsState()
+    val folderUsage by vm.folderUsage.collectAsState()
+    val syncPreview by vm.syncPreview.collectAsState()
     val settings by vm.settings.collectAsState()
     val profiles by vm.profiles.collectAsState()
     val bookmarks by vm.bookmarks.collectAsState()
@@ -157,16 +176,33 @@ fun BrowserScreen(vm: MainViewModel) {
     var showCreateMenu by remember { mutableStateOf(false) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var showCreateFileDialog by remember { mutableStateOf(false) }
+    var showCreateSymlinkDialog by remember { mutableStateOf(false) }
     var showSortDialog by remember { mutableStateOf(false) }
     var showGoToPathDialog by remember { mutableStateOf(false) }
     var showNewTabDialog by remember { mutableStateOf(false) }
     var showMoreTopMenu by remember { mutableStateOf(false) }
+    var showSyncPicker by remember { mutableStateOf(false) }
 
     var renameTarget by remember { mutableStateOf<FileItem?>(null) }
+    var batchRenameTargets by remember { mutableStateOf<List<FileItem>?>(null) }
+    var transferTabTargets by remember { mutableStateOf<List<FileItem>?>(null) }
     var deleteTargets by remember { mutableStateOf<List<FileItem>?>(null) }
     var compressTargets by remember { mutableStateOf<List<FileItem>?>(null) }
     var permTarget by remember { mutableStateOf<FileItem?>(null) }
     var propsTarget by remember { mutableStateOf<FileItem?>(null) }
+
+    val importPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            vm.uploadExternalUrisHere(uris)
+        }
+    }
+
+    val activeRemoteProfile = (activeTab.location as? FileLocation.Remote)?.let { rem ->
+        profiles.firstOrNull { it.id == rem.profileId }
+    }
+    val canChmodInActiveTab = activeTab.location !is FileLocation.Local
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -233,10 +269,10 @@ fun BrowserScreen(vm: MainViewModel) {
                     )
 
                     HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-                    DrawerSectionTitle("Сеть и инструменты")
+                    DrawerSectionTitle("Сеть и стриминг")
 
                     NavigationDrawerItem(
-                        label = { Text("FTP / SFTP / SSH") },
+                        label = { Text("FTP / SFTP / SSH / ADB") },
                         selected = false,
                         onClick = {
                             scope.launch { drawerState.close() }
@@ -271,14 +307,22 @@ fun BrowserScreen(vm: MainViewModel) {
                             },
                             icon = {
                                 Icon(
-                                    if (profile.protocol == RemoteProtocol.SSH) Icons.Outlined.Terminal else Icons.Outlined.Cloud,
+                                    when (profile.protocol) {
+                                        RemoteProtocol.SSH -> Icons.Outlined.Terminal
+                                        RemoteProtocol.ADB_WIFI -> Icons.Outlined.Usb
+                                        else -> Icons.Outlined.Cloud
+                                    },
                                     null,
                                     modifier = Modifier.size(20.dp)
                                 )
                             },
                             badge = {
                                 Text(
-                                    if (profile.protocol == RemoteProtocol.SSH) "SSH" else profile.protocol.name.take(4),
+                                    when (profile.protocol) {
+                                        RemoteProtocol.SSH -> "SSH"
+                                        RemoteProtocol.ADB_WIFI -> "ADB"
+                                        else -> profile.protocol.name.take(4)
+                                    },
                                     style = MaterialTheme.typography.labelSmall
                                 )
                             },
@@ -287,7 +331,7 @@ fun BrowserScreen(vm: MainViewModel) {
                     }
 
                     NavigationDrawerItem(
-                        label = { Text("Wi-Fi FTP-сервер") },
+                        label = { Text("Стриминг (Wi-Fi / ADB / HTTP)") },
                         selected = false,
                         onClick = {
                             scope.launch { drawerState.close() }
@@ -297,7 +341,7 @@ fun BrowserScreen(vm: MainViewModel) {
                         badge = {
                             if (ftpRuntime.isRunning) {
                                 Badge(containerColor = MaterialTheme.colorScheme.tertiary) {
-                                    Text("ON")
+                                    Text(if (ftpRuntime.useRoot) "ROOT" else "ON")
                                 }
                             }
                         },
@@ -342,10 +386,11 @@ fun BrowserScreen(vm: MainViewModel) {
                     SelectionTopBar(
                         selectedCount = selectedPaths.size,
                         selectedItems = vm.getSelectedItems(),
-                        isRootOrSftp = activeTab.location is FileLocation.Root ||
-                            (activeTab.location is FileLocation.Remote && contentState.items.firstOrNull()?.sourceType == SourceType.SFTP),
+                        isChmodCapable = canChmodInActiveTab,
+                        isRemoteOrRoot = activeTab.location !is FileLocation.Local,
                         onClear = { vm.clearSelection() },
                         onSelectAll = { vm.selectAllInActiveTab() },
+                        onInvertSelection = { vm.invertSelectionInActiveTab() },
                         onCopy = { vm.copyToClipboard(vm.getSelectedItems(), ClipboardOperation.COPY) },
                         onCut = { vm.copyToClipboard(vm.getSelectedItems(), ClipboardOperation.MOVE) },
                         onDelete = {
@@ -353,6 +398,9 @@ fun BrowserScreen(vm: MainViewModel) {
                             if (settings.confirmDelete) deleteTargets = items else vm.deleteItems(items)
                         },
                         onRename = { renameTarget = vm.getSelectedItems().firstOrNull() },
+                        onBatchRename = { batchRenameTargets = vm.getSelectedItems() },
+                        onSendToTab = { transferTabTargets = vm.getSelectedItems() },
+                        onDownloadLocal = { vm.downloadToLocalDownloads(vm.getSelectedItems()) },
                         onCompress = { compressTargets = vm.getSelectedItems() },
                         onPermissions = { permTarget = vm.getSelectedItems().firstOrNull() },
                         onProperties = { propsTarget = vm.getSelectedItems().firstOrNull() }
@@ -434,6 +482,28 @@ fun BrowserScreen(vm: MainViewModel) {
                                                 showCreateFileDialog = true
                                             }
                                         )
+                                        if (activeTab.location is FileLocation.Root ||
+                                            activeTab.location is FileLocation.Local ||
+                                            activeRemoteProfile?.protocol == RemoteProtocol.SFTP ||
+                                            activeRemoteProfile?.protocol == RemoteProtocol.ADB_WIFI
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Символическая ссылка") },
+                                                leadingIcon = { Icon(Icons.Outlined.Link, null) },
+                                                onClick = {
+                                                    showCreateMenu = false
+                                                    showCreateSymlinkDialog = true
+                                                }
+                                            )
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Загрузить файлы сюда...") },
+                                            leadingIcon = { Icon(Icons.Outlined.UploadFile, null) },
+                                            onClick = {
+                                                showCreateMenu = false
+                                                importPicker.launch(arrayOf("*/*"))
+                                            }
+                                        )
                                     }
                                 }
                                 Box {
@@ -474,6 +544,32 @@ fun BrowserScreen(vm: MainViewModel) {
                                             }
                                         )
                                         DropdownMenuItem(
+                                            text = { Text("Анализ места в папке") },
+                                            leadingIcon = { Icon(Icons.Outlined.PieChart, null) },
+                                            onClick = {
+                                                showMoreTopMenu = false
+                                                vm.analyzeActiveFolder()
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Синхронизировать с...") },
+                                            leadingIcon = { Icon(Icons.Outlined.Sync, null) },
+                                            onClick = {
+                                                showMoreTopMenu = false
+                                                showSyncPicker = true
+                                            }
+                                        )
+                                        if (activeTab.location is FileLocation.Local || activeTab.location is FileLocation.Root) {
+                                            DropdownMenuItem(
+                                                text = { Text("Стримить папку (Wi-Fi / ADB)") },
+                                                leadingIcon = { Icon(Icons.Outlined.WifiTethering, null) },
+                                                onClick = {
+                                                    showMoreTopMenu = false
+                                                    vm.streamDirectoryOverWifiAdb(activeTab.location)
+                                                }
+                                            )
+                                        }
+                                        DropdownMenuItem(
                                             text = { Text("Добавить в закладки") },
                                             leadingIcon = { Icon(Icons.Outlined.BookmarkBorder, null) },
                                             onClick = {
@@ -489,18 +585,18 @@ fun BrowserScreen(vm: MainViewModel) {
                                                 vm.refreshActiveTab()
                                             }
                                         )
-                                        if (activeTab.location is FileLocation.Remote) {
-                                            val prof = profiles.firstOrNull { it.id == (activeTab.location as FileLocation.Remote).profileId }
-                                            if (prof != null && (prof.protocol == RemoteProtocol.SFTP || prof.protocol == RemoteProtocol.SSH)) {
-                                                DropdownMenuItem(
-                                                    text = { Text("Открыть SSH-терминал") },
-                                                    leadingIcon = { Icon(Icons.Outlined.Terminal, null) },
-                                                    onClick = {
-                                                        showMoreTopMenu = false
-                                                        vm.openSshTerminal(prof)
-                                                    }
-                                                )
-                                            }
+                                        if (activeRemoteProfile != null &&
+                                            (activeRemoteProfile.protocol == RemoteProtocol.SFTP ||
+                                                activeRemoteProfile.protocol == RemoteProtocol.SSH)
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Открыть SSH-терминал") },
+                                                leadingIcon = { Icon(Icons.Outlined.Terminal, null) },
+                                                onClick = {
+                                                    showMoreTopMenu = false
+                                                    vm.openSshTerminal(activeRemoteProfile)
+                                                }
+                                            )
                                         }
                                     }
                                 }
@@ -525,16 +621,15 @@ fun BrowserScreen(vm: MainViewModel) {
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                // Tab bar
                 TabStrip(
                     tabs = tabs,
+                    profiles = profiles,
                     activeIndex = activeTabIndex,
                     onSelect = { vm.selectTab(it) },
                     onClose = { vm.closeTab(it) },
                     onAddTab = { showNewTabDialog = true }
                 )
 
-                // Breadcrumbs
                 BreadcrumbBar(
                     location = activeTab.location,
                     onNavigate = { vm.navigateInto(it) },
@@ -545,7 +640,6 @@ fun BrowserScreen(vm: MainViewModel) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
 
-                // Storage permission banner
                 if (activeTab.location is FileLocation.Local && !hasAllFilesAccess) {
                     Surface(
                         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -571,7 +665,6 @@ fun BrowserScreen(vm: MainViewModel) {
                     }
                 }
 
-                // Content area
                 when {
                     contentState.error != null -> {
                         ErrorStateView(
@@ -628,6 +721,8 @@ fun BrowserScreen(vm: MainViewModel) {
                                     item = item,
                                     selected = item.path in selectedPaths,
                                     selectionMode = selectedPaths.isNotEmpty(),
+                                    canChmod = canChmodInActiveTab,
+                                    isRemoteOrRoot = activeTab.location !is FileLocation.Local,
                                     onClick = {
                                         if (selectedPaths.isNotEmpty()) vm.toggleSelection(item.path)
                                         else vm.openFileItem(item)
@@ -636,6 +731,8 @@ fun BrowserScreen(vm: MainViewModel) {
                                     onToggleSelect = { vm.toggleSelection(item.path) },
                                     onCopy = { vm.copyToClipboard(listOf(item), ClipboardOperation.COPY) },
                                     onCut = { vm.copyToClipboard(listOf(item), ClipboardOperation.MOVE) },
+                                    onSendToTab = { transferTabTargets = listOf(item) },
+                                    onDownloadLocal = { vm.downloadToLocalDownloads(listOf(item)) },
                                     onDelete = {
                                         if (settings.confirmDelete) deleteTargets = listOf(item)
                                         else vm.deleteItems(listOf(item))
@@ -687,6 +784,16 @@ fun BrowserScreen(vm: MainViewModel) {
         )
     }
 
+    if (showCreateSymlinkDialog) {
+        CreateSymlinkDialog(
+            onDismiss = { showCreateSymlinkDialog = false },
+            onConfirm = { linkName, targetPath ->
+                showCreateSymlinkDialog = false
+                vm.createSymlink(linkName, targetPath)
+            }
+        )
+    }
+
     renameTarget?.let { target ->
         TextInputDialog(
             title = "Переименовать",
@@ -698,6 +805,34 @@ fun BrowserScreen(vm: MainViewModel) {
                 renameTarget = null
                 vm.renameItem(target, newName)
             }
+        )
+    }
+
+    batchRenameTargets?.let { targets ->
+        BatchRenameDialog(
+            items = targets,
+            onDismiss = { batchRenameTargets = null },
+            onApply = { prefix, suffix, find, replace, addIdx ->
+                batchRenameTargets = null
+                vm.batchRenameItems(targets, prefix, suffix, find, replace, addIdx)
+            }
+        )
+    }
+
+    transferTabTargets?.let { targets ->
+        TransferToTabDialog(
+            tabs = tabs,
+            activeTabId = activeTab.id,
+            itemCount = targets.size,
+            onTransfer = { dstLoc, isMove ->
+                transferTabTargets = null
+                vm.transferToLocation(
+                    targets,
+                    if (isMove) ClipboardOperation.MOVE else ClipboardOperation.COPY,
+                    dstLoc
+                )
+            },
+            onDismiss = { transferTabTargets = null }
         )
     }
 
@@ -753,9 +888,12 @@ fun BrowserScreen(vm: MainViewModel) {
     }
 
     permTarget?.let { target ->
+        val supportsOwner = activeTab.location is FileLocation.Root ||
+            activeRemoteProfile?.protocol == RemoteProtocol.SFTP ||
+            activeRemoteProfile?.protocol == RemoteProtocol.ADB_WIFI
         PermissionsDialog(
             item = target,
-            isRoot = activeTab.location is FileLocation.Root,
+            supportsOwnerAndRecursive = supportsOwner,
             onDismiss = { permTarget = null },
             onApply = { octal, owner, group, rec ->
                 permTarget = null
@@ -788,10 +926,51 @@ fun BrowserScreen(vm: MainViewModel) {
         )
     }
 
+    if (showSyncPicker) {
+        SyncTargetPickerDialog(
+            tabs = tabs,
+            activeTabId = activeTab.id,
+            bookmarks = bookmarks,
+            onSelectTarget = { targetLoc ->
+                showSyncPicker = false
+                vm.scanSyncWithLocation(targetLoc)
+            },
+            onDismiss = { showSyncPicker = false }
+        )
+    }
+
+    folderUsage?.let { entries ->
+        FolderUsageDialog(
+            entries = entries,
+            onNavigateInto = { item ->
+                vm.dismissFolderUsage()
+                if (item.isDirectory) vm.navigateInto(item.path)
+            },
+            onDismiss = { vm.dismissFolderUsage() }
+        )
+    }
+
+    syncPreview?.let { (srcLoc, dstLoc, candidates) ->
+        SyncPreviewDialog(
+            sourceLocation = srcLoc,
+            targetLocation = dstLoc,
+            candidates = candidates,
+            onStartSync = { selected -> vm.executeSyncPreview(selected) },
+            onDismiss = { vm.dismissSyncPreview() }
+        )
+    }
+
     transferProgress?.let { prog ->
         TransferProgressDialog(
             progress = prog,
             onCancel = { vm.cancelActiveOperation() }
+        )
+    }
+
+    activeConflict?.let { conflict ->
+        FileConflictDialog(
+            conflict = conflict,
+            onDecision = { dec -> vm.submitConflictDecision(dec) }
         )
     }
 }
@@ -811,13 +990,18 @@ private fun DrawerSectionTitle(title: String) {
 private fun SelectionTopBar(
     selectedCount: Int,
     selectedItems: List<FileItem>,
-    isRootOrSftp: Boolean,
+    isChmodCapable: Boolean,
+    isRemoteOrRoot: Boolean,
     onClear: () -> Unit,
     onSelectAll: () -> Unit,
+    onInvertSelection: () -> Unit,
     onCopy: () -> Unit,
     onCut: () -> Unit,
     onDelete: () -> Unit,
     onRename: () -> Unit,
+    onBatchRename: () -> Unit,
+    onSendToTab: () -> Unit,
+    onDownloadLocal: () -> Unit,
     onCompress: () -> Unit,
     onPermissions: () -> Unit,
     onProperties: () -> Unit
@@ -851,12 +1035,46 @@ private fun SelectionTopBar(
                     Icon(Icons.Outlined.MoreVert, contentDescription = "Ещё")
                 }
                 DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Инвертировать выделение") },
+                        onClick = {
+                            moreOpen = false
+                            onInvertSelection()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Отправить во вкладку...") },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Outlined.DriveFileMove, null) },
+                        onClick = {
+                            moreOpen = false
+                            onSendToTab()
+                        }
+                    )
+                    if (isRemoteOrRoot) {
+                        DropdownMenuItem(
+                            text = { Text("Скачать в Загрузки") },
+                            leadingIcon = { Icon(Icons.Outlined.Download, null) },
+                            onClick = {
+                                moreOpen = false
+                                onDownloadLocal()
+                            }
+                        )
+                    }
                     if (selectedItems.size == 1) {
                         DropdownMenuItem(
                             text = { Text("Переименовать") },
                             onClick = {
                                 moreOpen = false
                                 onRename()
+                            }
+                        )
+                    }
+                    if (selectedItems.size > 1) {
+                        DropdownMenuItem(
+                            text = { Text("Групповое переименование") },
+                            onClick = {
+                                moreOpen = false
+                                onBatchRename()
                             }
                         )
                     }
@@ -867,7 +1085,7 @@ private fun SelectionTopBar(
                             onCompress()
                         }
                     )
-                    if (selectedItems.size == 1 && isRootOrSftp) {
+                    if (selectedItems.size == 1 && isChmodCapable) {
                         DropdownMenuItem(
                             text = { Text("Права доступа (chmod)") },
                             onClick = {
@@ -894,6 +1112,7 @@ private fun SelectionTopBar(
 @Composable
 private fun TabStrip(
     tabs: List<com.ayuware.filemanager.model.BrowserTab>,
+    profiles: List<RemoteProfile>,
     activeIndex: Int,
     onSelect: (Int) -> Unit,
     onClose: (Int) -> Unit,
@@ -914,10 +1133,13 @@ private fun TabStrip(
                 val isActive = idx == activeIndex
                 val bg = if (isActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer
                 val fg = if (isActive) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
-                val icon = when (tab.location) {
+                val icon = when (val loc = tab.location) {
                     is FileLocation.Local -> Icons.Outlined.PhoneAndroid
                     is FileLocation.Root -> Icons.Outlined.Security
-                    is FileLocation.Remote -> Icons.Outlined.Cloud
+                    is FileLocation.Remote -> {
+                        val prof = profiles.firstOrNull { it.id == loc.profileId }
+                        if (prof?.protocol == RemoteProtocol.ADB_WIFI) Icons.Outlined.Usb else Icons.Outlined.Cloud
+                    }
                 }
                 Row(
                     modifier = Modifier
@@ -1045,11 +1267,15 @@ private fun FileListRow(
     item: FileItem,
     selected: Boolean,
     selectionMode: Boolean,
+    canChmod: Boolean,
+    isRemoteOrRoot: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onToggleSelect: () -> Unit,
     onCopy: () -> Unit,
     onCut: () -> Unit,
+    onSendToTab: () -> Unit,
+    onDownloadLocal: () -> Unit,
     onDelete: () -> Unit,
     onRename: () -> Unit,
     onOpenAsText: () -> Unit,
@@ -1120,7 +1346,7 @@ private fun FileListRow(
                     append(" • ")
                     append(FormatUtils.formatDate(item.lastModified))
                 }
-                if ((item.sourceType == SourceType.ROOT || item.sourceType == SourceType.SFTP) && !item.permissions.isNullOrBlank()) {
+                if (item.sourceType != SourceType.LOCAL && !item.permissions.isNullOrBlank()) {
                     append(" • ")
                     append(item.permissions)
                     if (!item.owner.isNullOrBlank()) {
@@ -1170,6 +1396,12 @@ private fun FileListRow(
                         onClick = { menuExpanded = false; onBookmark() }
                     )
                 }
+                if (isRemoteOrRoot) {
+                    DropdownMenuItem(
+                        text = { Text("Скачать в Загрузки") },
+                        onClick = { menuExpanded = false; onDownloadLocal() }
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text("Копировать") },
                     onClick = { menuExpanded = false; onCopy() }
@@ -1179,6 +1411,10 @@ private fun FileListRow(
                     onClick = { menuExpanded = false; onCut() }
                 )
                 DropdownMenuItem(
+                    text = { Text("Отправить во вкладку...") },
+                    onClick = { menuExpanded = false; onSendToTab() }
+                )
+                DropdownMenuItem(
                     text = { Text("Переименовать") },
                     onClick = { menuExpanded = false; onRename() }
                 )
@@ -1186,13 +1422,13 @@ private fun FileListRow(
                     text = { Text("Сжать в ZIP") },
                     onClick = { menuExpanded = false; onCompress() }
                 )
-                if (!item.isDirectory && item.name.endsWith(".zip", ignoreCase = true)) {
+                if (!item.isDirectory && FormatUtils.isExtractableArchive(item.name)) {
                     DropdownMenuItem(
-                        text = { Text("Распаковать ZIP") },
+                        text = { Text("Распаковать архив") },
                         onClick = { menuExpanded = false; onExtract() }
                     )
                 }
-                if (item.sourceType == SourceType.ROOT || item.sourceType == SourceType.SFTP) {
+                if (canChmod) {
                     DropdownMenuItem(
                         text = { Text("Права доступа (chmod)") },
                         onClick = { menuExpanded = false; onPermissions() }

@@ -25,11 +25,13 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.Usb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -84,7 +86,7 @@ fun NetworkScreen(vm: MainViewModel) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Назад")
                     }
                 },
-                title = { Text("Сеть: FTP / SFTP / SSH") }
+                title = { Text("Сеть: FTP / SFTP / SSH / ADB") }
             )
         },
         floatingActionButton = {
@@ -122,7 +124,7 @@ fun NetworkScreen(vm: MainViewModel) {
                     Text("Нет сохранённых подключений")
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Нажмите +, чтобы добавить SFTP, SSH или FTP сервер",
+                        "Нажмите +, чтобы добавить SFTP, SSH, FTP/FTPS или Wi-Fi ADB устройство",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -141,6 +143,7 @@ fun NetworkScreen(vm: MainViewModel) {
                         profile = profile,
                         onOpenFiles = { vm.openRemoteFiles(profile) },
                         onOpenTerminal = { vm.openSshTerminal(profile) },
+                        onDuplicate = { vm.duplicateRemoteProfile(profile) },
                         onEdit = {
                             isNewProfile = false
                             editingProfile = profile
@@ -171,11 +174,20 @@ private fun ProfileCard(
     profile: RemoteProfile,
     onOpenFiles: () -> Unit,
     onOpenTerminal: () -> Unit,
+    onDuplicate: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isSshCapable = profile.protocol == RemoteProtocol.SFTP || profile.protocol == RemoteProtocol.SSH
-    val accent = if (isSshCapable) AyuColors.SftpAccent else AyuColors.FtpAccent
+    val accent = when {
+        profile.protocol == RemoteProtocol.ADB_WIFI -> AyuColors.AdbAccent
+        isSshCapable -> AyuColors.SftpAccent
+        else -> AyuColors.FtpAccent
+    }
+    val userLabel = when (profile.protocol) {
+        RemoteProtocol.ADB_WIFI -> if (profile.useRoot) "su" else "shell"
+        else -> profile.username.ifBlank { "anonymous" }
+    }
 
     Surface(
         shape = MaterialTheme.shapes.medium,
@@ -194,7 +206,11 @@ private fun ProfileCard(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        if (profile.protocol == RemoteProtocol.SSH) Icons.Outlined.Terminal else Icons.Outlined.Cloud,
+                        when (profile.protocol) {
+                            RemoteProtocol.SSH -> Icons.Outlined.Terminal
+                            RemoteProtocol.ADB_WIFI -> Icons.Outlined.Usb
+                            else -> Icons.Outlined.Cloud
+                        },
                         null,
                         tint = accent
                     )
@@ -202,13 +218,16 @@ private fun ProfileCard(
                     Column {
                         Text(profile.name, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "${profile.protocol.label} • ${profile.username.ifBlank { "anonymous" }}@${profile.host}:${profile.port}",
+                            "${profile.protocol.label} • $userLabel@${profile.host}:${profile.port}",
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
                 Row {
+                    IconButton(onClick = onDuplicate) {
+                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Дублировать")
+                    }
                     IconButton(onClick = onEdit) {
                         Icon(Icons.Outlined.Edit, contentDescription = "Редактировать")
                     }
@@ -267,9 +286,14 @@ private fun ProfileEditDialog(
     var keyPassphrase by remember { mutableStateOf(initial.keyPassphrase) }
     var initialPath by remember { mutableStateOf(initial.initialPath) }
     var passiveMode by remember { mutableStateOf(initial.passiveMode) }
+    var charset by remember { mutableStateOf(initial.charset.ifBlank { "UTF-8" }) }
+    var useRoot by remember { mutableStateOf(initial.useRoot) }
+    var keepAliveText by remember { mutableStateOf(initial.keepAliveSeconds.toString()) }
+    var timeoutText by remember { mutableStateOf(initial.connectTimeoutMs.toString()) }
 
     var protoMenu by remember { mutableStateOf(false) }
     var authMenu by remember { mutableStateOf(false) }
+    var charsetMenu by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
@@ -285,6 +309,8 @@ private fun ProfileEditDialog(
 
     fun buildCandidate(): RemoteProfile {
         val portNum = portText.toIntOrNull() ?: protocol.defaultPort
+        val ka = (keepAliveText.toIntOrNull() ?: 30).coerceIn(0, 600)
+        val to = (timeoutText.toIntOrNull() ?: 15000).coerceIn(5000, 60000)
         return initial.copy(
             name = name.trim().ifBlank { "${protocol.label} ${host.trim()}" },
             protocol = protocol,
@@ -296,7 +322,11 @@ private fun ProfileEditDialog(
             privateKeyPem = privateKeyPem,
             keyPassphrase = keyPassphrase,
             initialPath = initialPath.trim().ifBlank { "/" },
-            passiveMode = passiveMode
+            passiveMode = passiveMode,
+            charset = charset,
+            useRoot = useRoot,
+            keepAliveSeconds = ka,
+            connectTimeoutMs = to
         )
     }
 
@@ -339,8 +369,20 @@ private fun ProfileEditDialog(
                                     protoMenu = false
                                     protocol = p
                                     portText = p.defaultPort.toString()
-                                    if (p == RemoteProtocol.SFTP || p == RemoteProtocol.SSH) {
-                                        if (authType == AuthType.ANONYMOUS) authType = AuthType.PASSWORD
+                                    when (p) {
+                                        RemoteProtocol.SFTP, RemoteProtocol.SSH -> {
+                                            if (authType != AuthType.PASSWORD && authType != AuthType.PRIVATE_KEY) {
+                                                authType = AuthType.PASSWORD
+                                            }
+                                        }
+                                        RemoteProtocol.ADB_WIFI -> {
+                                            authType = AuthType.ADB_KEY
+                                        }
+                                        else -> {
+                                            if (authType != AuthType.PASSWORD && authType != AuthType.ANONYMOUS) {
+                                                authType = AuthType.PASSWORD
+                                            }
+                                        }
                                     }
                                 }
                             )
@@ -366,82 +408,104 @@ private fun ProfileEditDialog(
                     )
                 }
 
-                // Auth selector
-                val availableAuth = if (protocol == RemoteProtocol.SFTP || protocol == RemoteProtocol.SSH) {
-                    listOf(AuthType.PASSWORD, AuthType.PRIVATE_KEY)
-                } else {
-                    listOf(AuthType.PASSWORD, AuthType.ANONYMOUS)
-                }
-                Box {
-                    OutlinedTextField(
-                        value = authType.label,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Авторизация") },
-                        trailingIcon = { Icon(Icons.Outlined.ArrowDropDown, null) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Box(
-                        modifier = Modifier
-                            .matchParentSize()
-                            .clickable { authMenu = true }
-                    )
-                    DropdownMenu(expanded = authMenu, onDismissRequest = { authMenu = false }) {
-                        availableAuth.forEach { a ->
-                            DropdownMenuItem(
-                                text = { Text(a.label) },
-                                onClick = {
-                                    authMenu = false
-                                    authType = a
-                                }
+                if (protocol == RemoteProtocol.ADB_WIFI) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Выполнять команды с Root (su -c)")
+                            Text(
+                                "Позволяет читать и стримить /, /data, /system на удалённом устройстве",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        Switch(checked = useRoot, onCheckedChange = { useRoot = it })
                     }
-                }
-
-                if (authType != AuthType.ANONYMOUS) {
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("Пользователь") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                    Text(
+                        "Используется встроенный RSA-2048 ключ ADB. При первом подключении подтвердите диалог отладки по сети/USB на целевом устройстве.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                }
-
-                if (authType == AuthType.PASSWORD) {
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("Пароль") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else if (authType == AuthType.PRIVATE_KEY) {
-                    OutlinedButton(
-                        onClick = { keyFilePicker.launch(arrayOf("*/*")) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Outlined.Key, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (privateKeyPem.isBlank()) "Выбрать файл ключа" else "Ключ загружен (${privateKeyPem.length} симв.)")
+                } else {
+                    val availableAuth = if (protocol == RemoteProtocol.SFTP || protocol == RemoteProtocol.SSH) {
+                        listOf(AuthType.PASSWORD, AuthType.PRIVATE_KEY)
+                    } else {
+                        listOf(AuthType.PASSWORD, AuthType.ANONYMOUS)
                     }
-                    OutlinedTextField(
-                        value = privateKeyPem,
-                        onValueChange = { privateKeyPem = it },
-                        label = { Text("Приватный ключ (PEM / OpenSSH)") },
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = keyPassphrase,
-                        onValueChange = { keyPassphrase = it },
-                        label = { Text("Passphrase (если есть)") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Box {
+                        OutlinedTextField(
+                            value = authType.label,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Авторизация") },
+                            trailingIcon = { Icon(Icons.Outlined.ArrowDropDown, null) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clickable { authMenu = true }
+                        )
+                        DropdownMenu(expanded = authMenu, onDismissRequest = { authMenu = false }) {
+                            availableAuth.forEach { a ->
+                                DropdownMenuItem(
+                                    text = { Text(a.label) },
+                                    onClick = {
+                                        authMenu = false
+                                        authType = a
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    if (authType != AuthType.ANONYMOUS) {
+                        OutlinedTextField(
+                            value = username,
+                            onValueChange = { username = it },
+                            label = { Text("Пользователь") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (authType == AuthType.PASSWORD) {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("Пароль") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else if (authType == AuthType.PRIVATE_KEY) {
+                        OutlinedButton(
+                            onClick = { keyFilePicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Outlined.Key, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (privateKeyPem.isBlank()) "Выбрать файл ключа" else "Ключ загружен (${privateKeyPem.length} симв.)")
+                        }
+                        OutlinedTextField(
+                            value = privateKeyPem,
+                            onValueChange = { privateKeyPem = it },
+                            label = { Text("Приватный ключ (PEM / OpenSSH)") },
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = keyPassphrase,
+                            onValueChange = { keyPassphrase = it },
+                            label = { Text("Passphrase (если есть)") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
 
                 OutlinedTextField(
@@ -461,6 +525,56 @@ private fun ProfileEditDialog(
                         Text("Пассивный режим (PASV)")
                         Switch(checked = passiveMode, onCheckedChange = { passiveMode = it })
                     }
+                }
+
+                // Charset + KeepAlive + Timeout
+                if (protocol != RemoteProtocol.ADB_WIFI && protocol != RemoteProtocol.SSH) {
+                    val charsets = listOf("UTF-8", "windows-1251", "CP866", "ISO-8859-1")
+                    Box {
+                        OutlinedTextField(
+                            value = charset,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Кодировка имён файлов") },
+                            trailingIcon = { Icon(Icons.Outlined.ArrowDropDown, null) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .clickable { charsetMenu = true }
+                        )
+                        DropdownMenu(expanded = charsetMenu, onDismissRequest = { charsetMenu = false }) {
+                            charsets.forEach { cs ->
+                                DropdownMenuItem(
+                                    text = { Text(cs) },
+                                    onClick = {
+                                        charsetMenu = false
+                                        charset = cs
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = keepAliveText,
+                        onValueChange = { keepAliveText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Keep-Alive (сек)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = timeoutText,
+                        onValueChange = { timeoutText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Таймаут (мс)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
                 }
 
                 HorizontalDivider()

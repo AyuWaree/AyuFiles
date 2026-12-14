@@ -23,8 +23,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.ClearAll
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.TextDecrease
+import androidx.compose.material.icons.outlined.TextIncrease
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -49,6 +52,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -66,10 +71,12 @@ fun SshTerminalScreen(vm: MainViewModel, profileId: String) {
         return
     }
 
+    val clipboard = LocalClipboardManager.current
     val state by session.state.collectAsState()
     val output by session.output.collectAsState()
 
     var inputCmd by remember { mutableStateOf("") }
+    var fontSizeSp by remember { mutableIntStateOf(12) }
     val history = remember { mutableStateListOf<String>() }
     var historyCursor by remember { mutableIntStateOf(-1) }
 
@@ -125,6 +132,18 @@ fun SshTerminalScreen(vm: MainViewModel, profileId: String) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = { fontSizeSp = (fontSizeSp - 1).coerceAtLeast(9) }) {
+                        Icon(Icons.Outlined.TextDecrease, contentDescription = "Уменьшить шрифт")
+                    }
+                    IconButton(onClick = { fontSizeSp = (fontSizeSp + 1).coerceAtMost(22) }) {
+                        Icon(Icons.Outlined.TextIncrease, contentDescription = "Увеличить шрифт")
+                    }
+                    IconButton(onClick = {
+                        clipboard.setText(AnnotatedString(output.text))
+                        vm.showToast("Вывод скопирован")
+                    }) {
+                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Копировать вывод")
+                    }
                     IconButton(onClick = { vm.openRemoteFiles(session.profile) }) {
                         Icon(Icons.Outlined.FolderOpen, contentDescription = "SFTP файлы")
                     }
@@ -145,7 +164,6 @@ fun SshTerminalScreen(vm: MainViewModel, profileId: String) {
                 .imePadding()
                 .background(Color(0xFF0A0D12))
         ) {
-            // Terminal output area
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -158,15 +176,15 @@ fun SshTerminalScreen(vm: MainViewModel, profileId: String) {
                         text = output,
                         style = TextStyle(
                             fontFamily = FontFamily.Monospace,
-                            fontSize = 12.5.sp,
-                            lineHeight = 17.sp,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp + 5).sp,
                             color = Color(0xFFE2E8F0)
                         )
                     )
                 }
             }
 
-            // Extra terminal keys bar
+            // Extra terminal keys & quick commands bar
             Surface(color = Color(0xFF131821), modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
@@ -197,6 +215,9 @@ fun SshTerminalScreen(vm: MainViewModel, profileId: String) {
                                 }
                             }
                         },
+                        "ls -la" to { session.sendCommand("ls -la") },
+                        "df -h" to { session.sendCommand("df -h") },
+                        "uname -a" to { session.sendCommand("uname -a") },
                         "/" to { inputCmd += "/" },
                         "-" to { inputCmd += "-" },
                         "|" to { inputCmd += "|" },
