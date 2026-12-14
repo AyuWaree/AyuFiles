@@ -53,7 +53,8 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
         }
         ftp.autodetectUTF8 = profile.charset.isBlank() || profile.charset.equals("UTF-8", ignoreCase = true)
 
-        ftp.connect(profile.host.trim(), profile.port)
+        val safePort = profile.port.coerceIn(1, 65535)
+        ftp.connect(profile.host.trim(), safePort)
         ftp.soTimeout = 45_000
         val reply = ftp.replyCode
         if (!FTPReply.isPositiveCompletion(reply)) {
@@ -171,6 +172,12 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
                 }.getOrElse {
                     ftp.listFiles()
                 }
+            } else if (target == "/") {
+                runCatching {
+                    if (ftp.hasFeature("MLSD")) ftp.mlistDir() else ftp.listFiles()
+                }.getOrElse {
+                    ftp.listFiles()
+                }
             } else {
                 runCatching {
                     if (ftp.hasFeature("MLSD")) ftp.mlistDir(target) else ftp.listFiles(target)
@@ -179,14 +186,25 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
                 }
             }
 
-            ftpFiles.mapNotNull { f -> toFileItem(f, target) }
+            ftpFiles.mapNotNull { f -> toFileItem(f, target) }.distinctBy { it.path }
         }
     }
 
+    private fun extractFtpEntryName(rawName: String?): String? {
+        val raw = rawName?.replace('\\', '/')?.trim()?.trimEnd('/') ?: return null
+        val leaf = raw.substringAfterLast('/')
+        if (leaf.isEmpty() || leaf == "." || leaf == "..") return null
+        return leaf
+    }
+
     private fun toFileItem(f: FTPFile, parentDir: String): FileItem? {
-        val rawName = f.name ?: return null
-        val name = FormatUtils.fileNameFromPath(rawName)
-        if (name.isEmpty() || name == "." || name == "..") return null
+        val listing = f.rawListing.orEmpty()
+        if (listing.contains("type=cdir", ignoreCase = true) ||
+            listing.contains("type=pdir", ignoreCase = true)
+        ) {
+            return null
+        }
+        val name = extractFtpEntryName(f.name) ?: return null
         val fullPath = FormatUtils.joinUnixPath(parentDir, name)
         val isDir = f.isDirectory
         val perms = formatFtpPerms(f)
@@ -255,7 +273,7 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
             } else {
                 ftp.listFiles(parent)
             }
-            val found = files.firstOrNull { FormatUtils.fileNameFromPath(it.name ?: "") == targetName }
+            val found = files.firstOrNull { extractFtpEntryName(it.name) == targetName }
                 ?: return@withClient null
             toFileItem(found, parent)?.copy(name = targetName, path = normalized)
         }
@@ -308,8 +326,7 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
                 ftp.listFiles(path)
             }
             for (child in children) {
-                val cName = FormatUtils.fileNameFromPath(child.name ?: continue)
-                if (cName.isEmpty() || cName == "." || cName == "..") continue
+                val cName = extractFtpEntryName(child.name) ?: continue
                 val childPath = FormatUtils.joinUnixPath(path, cName)
                 deleteRecursive(ftp, childPath, child.isDirectory && !child.isSymbolicLink, onProgress)
             }
@@ -466,8 +483,7 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
                 }.getOrElse { emptyArray() }
             } else emptyArray()
             for (child in children) {
-                val cName = FormatUtils.fileNameFromPath(child.name ?: continue)
-                if (cName.isEmpty() || cName == "." || cName == "..") continue
+                val cName = extractFtpEntryName(child.name) ?: continue
                 val childPath = FormatUtils.joinUnixPath(path, cName)
                 chmodFtpRecursive(ftp, childPath, mode, recursive = child.isDirectory && !child.isSymbolicLink)
             }
