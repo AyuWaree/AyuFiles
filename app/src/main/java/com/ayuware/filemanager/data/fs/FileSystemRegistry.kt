@@ -35,6 +35,7 @@ class FileSystemRegistry(private val prefs: AppPreferences) {
             RemoteProtocol.SFTP, RemoteProtocol.SSH -> SftpFileSystem(profile)
             RemoteProtocol.FTP, RemoteProtocol.FTPS_EXPLICIT, RemoteProtocol.FTPS_IMPLICIT ->
                 FtpFileSystem(profile)
+            RemoteProtocol.ADB_WIFI -> AdbFileSystem(profile, prefs)
         }
         remoteCache[profile.id] = profile to backend
         return backend
@@ -45,6 +46,7 @@ class FileSystemRegistry(private val prefs: AppPreferences) {
         when (removed) {
             is SftpFileSystem -> removed.close()
             is FtpFileSystem -> removed.close()
+            is AdbFileSystem -> removed.close()
         }
     }
 }

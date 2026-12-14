@@ -6,7 +6,10 @@ import com.ayuware.filemanager.model.RemoteProfile
 import com.ayuware.filemanager.model.RemoteProtocol
 import com.ayuware.filemanager.model.SourceType
 import com.ayuware.filemanager.util.FormatUtils
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -23,6 +26,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.cert.X509Certificate
+import java.time.Duration
 import javax.net.ssl.X509TrustManager
 
 class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
@@ -30,6 +34,7 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
         if (profile.protocol == RemoteProtocol.FTP) SourceType.FTP else SourceType.FTPS
 
     private val mutex = Mutex()
+    private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var client: FTPClient? = null
 
     private fun createClient(): FTPClient {
@@ -38,15 +43,21 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
             RemoteProtocol.FTPS_EXPLICIT -> FTPSClient(false).apply { trustManager = permissiveTrustManager }
             else -> FTPClient()
         }
+        val timeoutMs = profile.connectTimeoutMs.coerceIn(5_000, 60_000)
         ftp.controlEncoding = profile.charset.ifBlank { "UTF-8" }
-        ftp.connectTimeout = 12_000
-        ftp.defaultTimeout = 15_000
-        ftp.autodetectUTF8 = true
+        ftp.connectTimeout = timeoutMs
+        ftp.defaultTimeout = timeoutMs
+        ftp.setDataTimeout(Duration.ofSeconds(45))
+        if (profile.keepAliveSeconds > 0) {
+            ftp.setControlKeepAliveTimeout(Duration.ofSeconds(profile.keepAliveSeconds.toLong()))
+        }
+        ftp.autodetectUTF8 = profile.charset.isBlank() || profile.charset.equals("UTF-8", ignoreCase = true)
 
         ftp.connect(profile.host.trim(), profile.port)
+        ftp.soTimeout = 45_000
         val reply = ftp.replyCode
         if (!FTPReply.isPositiveCompletion(reply)) {
-            ftp.disconnect()
+            runCatching { ftp.disconnect() }
             throw IOException("FTP сервер отклонил подключение (код $reply)")
         }
 
@@ -58,7 +69,7 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
         val pass = if (profile.authType == AuthType.ANONYMOUS) "anonymous@ayufiles" else profile.password
 
         if (!ftp.login(user, pass)) {
-            ftp.disconnect()
+            runCatching { ftp.disconnect() }
             throw IOException("Ошибка авторизации FTP для пользователя '$user'")
         }
 
@@ -70,19 +81,26 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
         }
 
         ftp.setFileType(FTP.BINARY_FILE_TYPE)
+        applyTransferMode(ftp)
+        if (ftp.autodetectUTF8) {
+            runCatching { ftp.sendCommand("OPTS", "UTF8 ON") }
+        }
+        return ftp
+    }
+
+    private fun applyTransferMode(ftp: FTPClient) {
         if (profile.passiveMode) {
             ftp.enterLocalPassiveMode()
         } else {
             ftp.enterLocalActiveMode()
         }
-        runCatching { ftp.sendCommand("OPTS", "UTF8 ON") }
-        return ftp
     }
 
     private suspend fun <T> withClient(block: (FTPClient) -> T): T = withContext(Dispatchers.IO) {
         mutex.withLock {
             val ftp = ensureConnectedLocked()
             try {
+                applyTransferMode(ftp)
                 block(ftp)
             } catch (e: Exception) {
                 disconnectLocked()
@@ -104,24 +122,40 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
     }
 
     private fun disconnectLocked() {
-        runCatching {
-            if (client?.isConnected == true) {
-                client?.logout()
-                client?.disconnect()
+        val old = client
+        client = null
+        if (old != null) {
+            runCatching {
+                if (old.isConnected) {
+                    runCatching { old.logout() }
+                    runCatching { old.disconnect() }
+                }
             }
         }
-        client = null
     }
 
     fun close() {
-        disconnectLocked()
+        val old = client
+        client = null
+        if (old != null) {
+            teardownScope.launch {
+                runCatching {
+                    if (old.isConnected) {
+                        runCatching { old.logout() }
+                        runCatching { old.disconnect() }
+                    }
+                }
+            }
+        }
     }
 
     suspend fun testConnection(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             withClient { ftp ->
                 val pwd = ftp.printWorkingDirectory() ?: "/"
-                "Подключено к ${profile.host}:${profile.port} (каталог: $pwd)"
+                val sys = runCatching { ftp.systemType }.getOrNull().orEmpty()
+                val suffix = if (sys.isNotBlank()) ", $sys" else ""
+                "Подключено к ${profile.host}:${profile.port} (каталог: $pwd$suffix)"
             }
         }
     }
@@ -129,32 +163,47 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
     override suspend fun list(path: String): Result<List<FileItem>> = runCatching {
         withClient { ftp ->
             val target = FormatUtils.normalizeUnixPath(path)
-            val ftpFiles: Array<FTPFile> = runCatching {
-                if (ftp.hasFeature("MLSD")) ftp.mlistDir(target) else ftp.listFiles(target)
-            }.getOrElse {
-                ftp.listFiles(target)
+            // CWD first avoids FTP globbing issues with spaces and brackets like [2026]
+            val cwdChanged = ftp.changeWorkingDirectory(target)
+            val ftpFiles: Array<FTPFile> = if (cwdChanged) {
+                runCatching {
+                    if (ftp.hasFeature("MLSD")) ftp.mlistDir() else ftp.listFiles()
+                }.getOrElse {
+                    ftp.listFiles()
+                }
+            } else {
+                runCatching {
+                    if (ftp.hasFeature("MLSD")) ftp.mlistDir(target) else ftp.listFiles(target)
+                }.getOrElse {
+                    throw IOException("Не удалось открыть каталог $target: ${ftp.replyString.trim()}")
+                }
             }
 
-            ftpFiles.mapNotNull { f ->
-                val name = f.name ?: return@mapNotNull null
-                if (name == "." || name == "..") return@mapNotNull null
-                val fullPath = FormatUtils.joinUnixPath(target, name)
-                val isDir = f.isDirectory
-                FileItem(
-                    name = name,
-                    path = fullPath,
-                    isDirectory = isDir,
-                    isSymlink = f.isSymbolicLink,
-                    symlinkTarget = f.link,
-                    size = if (isDir) 0L else f.size.coerceAtLeast(0L),
-                    lastModified = f.timestamp?.timeInMillis ?: 0L,
-                    permissions = formatFtpPerms(f),
-                    owner = f.user?.ifBlank { null },
-                    group = f.group?.ifBlank { null },
-                    sourceType = sourceType
-                )
-            }
+            ftpFiles.mapNotNull { f -> toFileItem(f, target) }
         }
+    }
+
+    private fun toFileItem(f: FTPFile, parentDir: String): FileItem? {
+        val rawName = f.name ?: return null
+        val name = FormatUtils.fileNameFromPath(rawName)
+        if (name.isEmpty() || name == "." || name == "..") return null
+        val fullPath = FormatUtils.joinUnixPath(parentDir, name)
+        val isDir = f.isDirectory
+        val perms = formatFtpPerms(f)
+        return FileItem(
+            name = name,
+            path = fullPath,
+            isDirectory = isDir,
+            isSymlink = f.isSymbolicLink,
+            symlinkTarget = f.link,
+            size = if (isDir) 0L else f.size.coerceAtLeast(0L),
+            lastModified = f.timestamp?.timeInMillis ?: 0L,
+            permissions = perms,
+            octalPermissions = permsToOctal(perms),
+            owner = f.user?.ifBlank { null },
+            group = f.group?.ifBlank { null },
+            sourceType = sourceType
+        )
     }
 
     private fun formatFtpPerms(f: FTPFile): String {
@@ -168,19 +217,57 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
         return sb.toString()
     }
 
-    override suspend fun exists(path: String): Boolean = runCatching {
-        withClient { ftp ->
-            val parent = FormatUtils.parentUnixPath(path)
-            val name = FormatUtils.fileNameFromPath(path)
-            ftp.listFiles(parent).any { it.name == name }
+    private fun permsToOctal(perms: String): String? {
+        if (perms.length < 9) return null
+        var mode = 0
+        val bits = intArrayOf(0x100, 0x080, 0x040, 0x020, 0x010, 0x008, 0x004, 0x002, 0x001)
+        for (i in 0 until 9) {
+            if (perms[i] != '-') mode = mode or bits[i]
         }
-    }.getOrDefault(false)
+        return FormatUtils.modeToOctal(mode)
+    }
+
+    override suspend fun stat(path: String): FileItem? = runCatching {
+        withClient { ftp ->
+            val normalized = FormatUtils.normalizeUnixPath(path)
+            if (normalized == "/") {
+                return@withClient FileItem(
+                    name = "/",
+                    path = "/",
+                    isDirectory = true,
+                    sourceType = sourceType
+                )
+            }
+            val parent = FormatUtils.parentUnixPath(normalized)
+            val targetName = FormatUtils.fileNameFromPath(normalized)
+
+            if (runCatching { ftp.hasFeature("MLST") }.getOrDefault(false)) {
+                val mFile = runCatching { ftp.mlistFile(normalized) }.getOrNull()
+                if (mFile != null) {
+                    return@withClient toFileItem(mFile, parent)?.copy(name = targetName, path = normalized)
+                }
+            }
+
+            val files = if (ftp.changeWorkingDirectory(parent)) {
+                runCatching {
+                    if (ftp.hasFeature("MLSD")) ftp.mlistDir() else ftp.listFiles()
+                }.getOrElse { ftp.listFiles() }
+            } else {
+                ftp.listFiles(parent)
+            }
+            val found = files.firstOrNull { FormatUtils.fileNameFromPath(it.name ?: "") == targetName }
+                ?: return@withClient null
+            toFileItem(found, parent)?.copy(name = targetName, path = normalized)
+        }
+    }.getOrNull()
+
+    override suspend fun exists(path: String): Boolean = stat(path) != null
 
     override suspend fun createDirectory(parentPath: String, name: String): Result<Unit> = runCatching {
         withClient { ftp ->
             val target = FormatUtils.joinUnixPath(parentPath, name)
             if (!ftp.makeDirectory(target)) {
-                throw IOException("Не удалось создать папку '$name': ${ftp.replyString}")
+                throw IOException("Не удалось создать папку '$name': ${ftp.replyString.trim()}")
             }
         }
     }
@@ -189,7 +276,7 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
         withClient { ftp ->
             val target = FormatUtils.joinUnixPath(parentPath, name)
             if (!ftp.storeFile(target, ByteArrayInputStream(byteArrayOf()))) {
-                throw IOException("Не удалось создать файл '$name': ${ftp.replyString}")
+                throw IOException("Не удалось создать файл '$name': ${ftp.replyString.trim()}")
             }
         }
     }
@@ -200,7 +287,7 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
     ): Result<Unit> = runCatching {
         withClient { ftp ->
             for (item in items) {
-                deleteRecursive(ftp, item.path, item.isDirectory, onProgress)
+                deleteRecursive(ftp, item.path, item.isDirectory && !item.isSymlink, onProgress)
             }
         }
     }
@@ -213,18 +300,26 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
     ) {
         onProgress(FormatUtils.fileNameFromPath(path))
         if (isDir) {
-            val children = ftp.listFiles(path)
-            for (child in children) {
-                if (child.name == "." || child.name == "..") continue
-                val childPath = FormatUtils.joinUnixPath(path, child.name)
-                deleteRecursive(ftp, childPath, child.isDirectory, onProgress)
+            val children = if (ftp.changeWorkingDirectory(path)) {
+                runCatching {
+                    if (ftp.hasFeature("MLSD")) ftp.mlistDir() else ftp.listFiles()
+                }.getOrElse { ftp.listFiles() }
+            } else {
+                ftp.listFiles(path)
             }
+            for (child in children) {
+                val cName = FormatUtils.fileNameFromPath(child.name ?: continue)
+                if (cName.isEmpty() || cName == "." || cName == "..") continue
+                val childPath = FormatUtils.joinUnixPath(path, cName)
+                deleteRecursive(ftp, childPath, child.isDirectory && !child.isSymbolicLink, onProgress)
+            }
+            runCatching { ftp.changeWorkingDirectory(FormatUtils.parentUnixPath(path)) }
             if (!ftp.removeDirectory(path)) {
-                throw IOException("Ошибка удаления папки $path: ${ftp.replyString}")
+                throw IOException("Ошибка удаления папки $path: ${ftp.replyString.trim()}")
             }
         } else {
             if (!ftp.deleteFile(path)) {
-                throw IOException("Ошибка удаления файла $path: ${ftp.replyString}")
+                throw IOException("Ошибка удаления файла $path: ${ftp.replyString.trim()}")
             }
         }
     }
@@ -233,77 +328,77 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
         withClient { ftp ->
             val dst = FormatUtils.joinUnixPath(FormatUtils.parentUnixPath(item.path), newName)
             if (!ftp.rename(item.path, dst)) {
-                throw IOException("Не удалось переименовать: ${ftp.replyString}")
+                throw IOException("Не удалось переименовать: ${ftp.replyString.trim()}")
             }
         }
     }
 
-    override suspend fun readBytes(path: String, maxBytes: Long): Result<ByteArray> = runCatching {
+    override suspend fun move(srcPath: String, dstPath: String): Result<Unit> = runCatching {
         withClient { ftp ->
-            val out = ByteArrayOutputStream()
-            if (!ftp.retrieveFile(path, out)) {
-                throw IOException("Ошибка чтения файла $path: ${ftp.replyString}")
+            val srcNorm = FormatUtils.normalizeUnixPath(srcPath)
+            val dstNorm = FormatUtils.normalizeUnixPath(dstPath)
+            ensureDirs(ftp, FormatUtils.parentUnixPath(dstNorm))
+            runCatching { ftp.deleteFile(dstNorm) }
+            if (!ftp.rename(srcNorm, dstNorm)) {
+                throw IOException("Серверное перемещение FTP (RNFR/RNTO) отклонено: ${ftp.replyString.trim()}")
             }
-            if (out.size() > maxBytes) {
-                throw IOException("Файл слишком большой (${FormatUtils.formatSize(out.size().toLong())})")
-            }
-            out.toByteArray()
         }
     }
+
+    override suspend fun readBytes(path: String, maxBytes: Long): Result<ByteArray> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                // Stream with strict byte cap to prevent OutOfMemoryError on huge remote files
+                openInputStream(path).getOrThrow().use { stream ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(32768)
+                    var total = 0L
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            throw IOException(
+                                "Файл превышает лимит предпросмотра (${FormatUtils.formatSize(maxBytes)})"
+                            )
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            }
+        }
 
     override suspend fun writeBytes(path: String, bytes: ByteArray): Result<Unit> = runCatching {
         withClient { ftp ->
+            ensureDirs(ftp, FormatUtils.parentUnixPath(path))
             if (!ftp.storeFile(path, ByteArrayInputStream(bytes))) {
-                throw IOException("Ошибка записи $path: ${ftp.replyString}")
+                throw IOException("Ошибка записи $path: ${ftp.replyString.trim()}")
             }
         }
     }
 
-    override suspend fun openInputStream(path: String): Result<InputStream> = withContext(Dispatchers.IO) {
-        runCatching {
-            val streamClient = createClient()
-            val raw = streamClient.retrieveFileStream(path)
-                ?: run {
-                    val reply = streamClient.replyString
-                    runCatching { streamClient.disconnect() }
-                    throw IOException("Не удалось открыть поток чтения $path: $reply")
-                }
-            object : FilterInputStream(raw) {
-                override fun close() {
-                    try {
-                        super.close()
-                        runCatching { streamClient.completePendingCommand() }
-                    } finally {
-                        runCatching { streamClient.logout() }
-                        runCatching { streamClient.disconnect() }
-                    }
-                }
-            }
-        }
-    }
+    override suspend fun openInputStream(path: String): Result<InputStream> =
+        openInputStreamAt(path, 0L)
 
-    override suspend fun openOutputStream(path: String, sizeHint: Long): Result<OutputStream> =
+    override suspend fun openInputStreamAt(path: String, offset: Long): Result<InputStream> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val streamClient = createClient()
-                ensureDirs(streamClient, FormatUtils.parentUnixPath(path))
-                val raw = streamClient.storeFileStream(path)
+                if (offset > 0L) {
+                    streamClient.restartOffset = offset
+                }
+                val raw = streamClient.retrieveFileStream(path)
                     ?: run {
                         val reply = streamClient.replyString
                         runCatching { streamClient.disconnect() }
-                        throw IOException("Не удалось открыть поток записи $path: $reply")
+                        throw IOException("Не удалось открыть поток чтения $path: ${reply?.trim()}")
                     }
-                object : FilterOutputStream(raw) {
-                    override fun write(b: ByteArray, off: Int, len: Int) {
-                        out.write(b, off, len)
-                    }
-
+                object : FilterInputStream(raw) {
                     override fun close() {
                         try {
                             super.close()
-                            if (!streamClient.completePendingCommand()) {
-                                throw IOException("FTP не подтвердил запись $path: ${streamClient.replyString}")
-                            }
+                            runCatching { streamClient.completePendingCommand() }
                         } finally {
                             runCatching { streamClient.logout() }
                             runCatching { streamClient.disconnect() }
@@ -313,6 +408,72 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
             }
         }
 
+    override suspend fun openOutputStream(
+        path: String,
+        sizeHint: Long,
+        append: Boolean
+    ): Result<OutputStream> = withContext(Dispatchers.IO) {
+        runCatching {
+            val streamClient = createClient()
+            ensureDirs(streamClient, FormatUtils.parentUnixPath(path))
+            val raw = (if (append) streamClient.appendFileStream(path) else streamClient.storeFileStream(path))
+                ?: run {
+                    val reply = streamClient.replyString
+                    runCatching { streamClient.disconnect() }
+                    throw IOException("Не удалось открыть поток записи $path: ${reply?.trim()}")
+                }
+            object : FilterOutputStream(raw) {
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    out.write(b, off, len)
+                }
+
+                override fun close() {
+                    try {
+                        super.close()
+                        if (!streamClient.completePendingCommand()) {
+                            throw IOException("FTP не подтвердил запись $path: ${streamClient.replyString?.trim()}")
+                        }
+                    } finally {
+                        runCatching { streamClient.logout() }
+                        runCatching { streamClient.disconnect() }
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun setPermissions(
+        path: String,
+        octalMode: String,
+        owner: String?,
+        group: String?,
+        recursive: Boolean
+    ): Result<Unit> = runCatching {
+        withClient { ftp ->
+            val cleanMode = octalMode.trim().ifBlank { "644" }
+            chmodFtpRecursive(ftp, FormatUtils.normalizeUnixPath(path), cleanMode, recursive)
+        }
+    }
+
+    private fun chmodFtpRecursive(ftp: FTPClient, path: String, mode: String, recursive: Boolean) {
+        if (!ftp.sendSiteCommand("CHMOD $mode $path")) {
+            throw IOException("Сервер FTP не поддерживает SITE CHMOD: ${ftp.replyString.trim()}")
+        }
+        if (recursive) {
+            val children = if (ftp.changeWorkingDirectory(path)) {
+                runCatching {
+                    if (ftp.hasFeature("MLSD")) ftp.mlistDir() else ftp.listFiles()
+                }.getOrElse { emptyArray() }
+            } else emptyArray()
+            for (child in children) {
+                val cName = FormatUtils.fileNameFromPath(child.name ?: continue)
+                if (cName.isEmpty() || cName == "." || cName == "..") continue
+                val childPath = FormatUtils.joinUnixPath(path, cName)
+                chmodFtpRecursive(ftp, childPath, mode, recursive = child.isDirectory && !child.isSymbolicLink)
+            }
+        }
+    }
+
     private fun ensureDirs(ftp: FTPClient, dirPath: String) {
         val normalized = FormatUtils.normalizeUnixPath(dirPath)
         if (normalized == "/") return
@@ -320,7 +481,9 @@ class FtpFileSystem(private val profile: RemoteProfile) : FileSystemBackend {
         var cur = ""
         for (part in parts) {
             cur += "/$part"
-            ftp.makeDirectory(cur)
+            if (!ftp.changeWorkingDirectory(cur)) {
+                ftp.makeDirectory(cur)
+            }
         }
     }
 

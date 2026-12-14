@@ -12,8 +12,11 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 
 class LocalFileSystem : FileSystemBackend {
     override val sourceType: SourceType = SourceType.LOCAL
@@ -32,31 +35,32 @@ class LocalFileSystem : FileSystemBackend {
                     "Нет доступа к папке ${dir.absolutePath}. Проверьте разрешение на доступ ко всем файлам или используйте Root."
                 )
 
-            files.map { file ->
-                val nioPath = file.toPath()
-                val isSymlink = runCatching { Files.isSymbolicLink(nioPath) }.getOrDefault(false)
-                val target = if (isSymlink) {
-                    runCatching { Files.readSymbolicLink(nioPath).toString() }.getOrNull()
-                } else null
-                val isDir = if (isSymlink) {
-                    runCatching { Files.isDirectory(nioPath) }.getOrDefault(file.isDirectory)
-                } else {
-                    file.isDirectory
-                }
-
-                FileItem(
-                    name = file.name,
-                    path = file.absolutePath,
-                    isDirectory = isDir,
-                    isSymlink = isSymlink,
-                    symlinkTarget = target,
-                    size = if (isDir) 0L else file.length(),
-                    lastModified = file.lastModified(),
-                    permissions = buildBasicPermissions(file),
-                    sourceType = SourceType.LOCAL
-                )
-            }
+            files.map { file -> toFileItem(file) }
         }
+    }
+
+    private fun toFileItem(file: File): FileItem {
+        val nioPath = file.toPath()
+        val isSymlink = runCatching { Files.isSymbolicLink(nioPath) }.getOrDefault(false)
+        val target = if (isSymlink) {
+            runCatching { Files.readSymbolicLink(nioPath).toString() }.getOrNull()
+        } else null
+        val isDir = if (isSymlink) {
+            runCatching { Files.isDirectory(nioPath) }.getOrDefault(file.isDirectory)
+        } else {
+            file.isDirectory
+        }
+        return FileItem(
+            name = file.name.ifEmpty { "/" },
+            path = file.absolutePath,
+            isDirectory = isDir,
+            isSymlink = isSymlink,
+            symlinkTarget = target,
+            size = if (isDir) 0L else file.length(),
+            lastModified = file.lastModified(),
+            permissions = buildBasicPermissions(file),
+            sourceType = SourceType.LOCAL
+        )
     }
 
     private fun buildBasicPermissions(file: File): String {
@@ -66,9 +70,17 @@ class LocalFileSystem : FileSystemBackend {
         return "$r$w$x------"
     }
 
+    override suspend fun stat(path: String): FileItem? = withContext(Dispatchers.IO) {
+        val file = File(FormatUtils.normalizeUnixPath(path))
+        val exists = file.exists() || runCatching {
+            Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+        }.getOrDefault(false)
+        if (!exists) null else toFileItem(file)
+    }
+
     override suspend fun exists(path: String): Boolean = withContext(Dispatchers.IO) {
-        val file = File(path)
-        file.exists() || Files.isSymbolicLink(file.toPath())
+        val file = File(FormatUtils.normalizeUnixPath(path))
+        file.exists() || runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
     }
 
     override suspend fun createDirectory(parentPath: String, name: String): Result<Unit> =
@@ -86,7 +98,18 @@ class LocalFileSystem : FileSystemBackend {
             runCatching {
                 val target = File(parentPath, name)
                 if (target.exists()) throw IOException("Файл '$name' уже существует")
+                target.parentFile?.mkdirs()
                 if (!target.createNewFile()) throw IOException("Не удалось создать файл '$name'")
+                Unit
+            }
+        }
+
+    override suspend fun createSymlink(linkPath: String, targetPath: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val link = Paths.get(FormatUtils.normalizeUnixPath(linkPath))
+                val target = Paths.get(targetPath)
+                Files.createSymbolicLink(link, target)
                 Unit
             }
         }
@@ -114,7 +137,7 @@ class LocalFileSystem : FileSystemBackend {
                 deleteRecursive(child, onProgress)
             }
         }
-        if (Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+        if (runCatching { Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS) }.getOrDefault(file.exists())) {
             if (!file.delete()) {
                 throw IOException("Не удалось удалить: ${file.absolutePath}")
             }
@@ -133,13 +156,35 @@ class LocalFileSystem : FileSystemBackend {
             }
         }
 
+    override suspend fun move(srcPath: String, dstPath: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val src = File(FormatUtils.normalizeUnixPath(srcPath))
+                val dst = File(FormatUtils.normalizeUnixPath(dstPath))
+                dst.parentFile?.mkdirs()
+                runCatching {
+                    Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }.onFailure {
+                    if (dst.exists() && !dst.delete()) {
+                        throw IOException("Не удалось заменить существующий файл ${dst.name}")
+                    }
+                    if (!src.renameTo(dst)) {
+                        throw IOException("Не удалось переместить ${src.name}")
+                    }
+                }
+                Unit
+            }
+        }
+
     override suspend fun readBytes(path: String, maxBytes: Long): Result<ByteArray> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val file = File(path)
                 if (!file.exists()) throw IOException("Файл не найден: $path")
                 if (file.length() > maxBytes) {
-                    throw IOException("Файл слишком большой (${FormatUtils.formatSize(file.length())}, лимит ${FormatUtils.formatSize(maxBytes)})")
+                    throw IOException(
+                        "Файл слишком большой (${FormatUtils.formatSize(file.length())}, лимит ${FormatUtils.formatSize(maxBytes)})"
+                    )
                 }
                 file.readBytes()
             }
@@ -148,7 +193,9 @@ class LocalFileSystem : FileSystemBackend {
     override suspend fun writeBytes(path: String, bytes: ByteArray): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                File(path).writeBytes(bytes)
+                val f = File(path)
+                f.parentFile?.mkdirs()
+                f.writeBytes(bytes)
             }
         }
 
@@ -157,14 +204,33 @@ class LocalFileSystem : FileSystemBackend {
             runCatching { FileInputStream(File(path)) }
         }
 
-    override suspend fun openOutputStream(path: String, sizeHint: Long): Result<OutputStream> =
+    override suspend fun openInputStreamAt(path: String, offset: Long): Result<InputStream> =
         withContext(Dispatchers.IO) {
+            if (offset <= 0L) return@withContext runCatching { FileInputStream(File(path)) }
             runCatching {
-                val file = File(path)
-                file.parentFile?.mkdirs()
-                FileOutputStream(file)
+                val raf = RandomAccessFile(File(path), "r")
+                raf.seek(offset)
+                object : InputStream() {
+                    override fun read(): Int = raf.read()
+                    override fun read(b: ByteArray, off: Int, len: Int): Int = raf.read(b, off, len)
+                    override fun close() {
+                        raf.close()
+                    }
+                }
             }
         }
+
+    override suspend fun openOutputStream(
+        path: String,
+        sizeHint: Long,
+        append: Boolean
+    ): Result<OutputStream> = withContext(Dispatchers.IO) {
+        runCatching {
+            val file = File(path)
+            file.parentFile?.mkdirs()
+            FileOutputStream(file, append)
+        }
+    }
 
     override suspend fun getStorageStats(path: String): StorageStats? = withContext(Dispatchers.IO) {
         runCatching {
