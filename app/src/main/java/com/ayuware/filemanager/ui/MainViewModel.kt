@@ -2,10 +2,13 @@ package com.ayuware.filemanager.ui
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ayuware.filemanager.AyuFilesApp
+import com.ayuware.filemanager.data.fs.AdbFileSystem
 import com.ayuware.filemanager.data.fs.FtpFileSystem
 import com.ayuware.filemanager.data.fs.SftpFileSystem
 import com.ayuware.filemanager.data.fs.StorageStats
@@ -16,29 +19,39 @@ import com.ayuware.filemanager.model.BrowserTab
 import com.ayuware.filemanager.model.ClipboardItem
 import com.ayuware.filemanager.model.ClipboardOperation
 import com.ayuware.filemanager.model.ClipboardState
+import com.ayuware.filemanager.model.ConflictAction
+import com.ayuware.filemanager.model.ConflictDecision
+import com.ayuware.filemanager.model.DefaultConflictPolicy
 import com.ayuware.filemanager.model.FileCategory
+import com.ayuware.filemanager.model.FileConflict
 import com.ayuware.filemanager.model.FileItem
 import com.ayuware.filemanager.model.FileLocation
+import com.ayuware.filemanager.model.FolderUsageEntry
 import com.ayuware.filemanager.model.FtpServerConfig
 import com.ayuware.filemanager.model.RemoteProfile
 import com.ayuware.filemanager.model.RemoteProtocol
 import com.ayuware.filemanager.model.SortConfig
 import com.ayuware.filemanager.model.SortField
+import com.ayuware.filemanager.model.SyncCandidate
 import com.ayuware.filemanager.model.ThemeMode
 import com.ayuware.filemanager.model.TransferProgress
+import com.ayuware.filemanager.model.WirelessAdbStatus
+import com.ayuware.filemanager.service.EmbeddedFtpServer
 import com.ayuware.filemanager.service.FtpServerService
 import com.ayuware.filemanager.util.FileOpenHelper
 import com.ayuware.filemanager.util.FormatUtils
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 
 sealed interface ScreenRoute {
@@ -47,7 +60,11 @@ sealed interface ScreenRoute {
     data class SshTerminal(val profileId: String) : ScreenRoute
     data object FtpServer : ScreenRoute
     data class TextEditor(val item: FileItem, val location: FileLocation) : ScreenRoute
-    data class ImageViewer(val item: FileItem, val location: FileLocation) : ScreenRoute
+    data class ImageViewer(
+        val item: FileItem,
+        val location: FileLocation,
+        val siblings: List<FileItem> = emptyList()
+    ) : ScreenRoute
     data object Settings : ScreenRoute
 }
 
@@ -71,11 +88,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val ftpServerRuntime = container.ftpServer.state
 
     private val _screenStack = MutableStateFlow<List<ScreenRoute>>(listOf(ScreenRoute.Browser))
-    val currentScreen: StateFlow<ScreenRoute> = MutableStateFlow<ScreenRoute>(ScreenRoute.Browser).also { out ->
-        viewModelScope.launch {
-            _screenStack.collect { stack -> out.value = stack.lastOrNull() ?: ScreenRoute.Browser }
-        }
-    }
+    private val _currentScreen = MutableStateFlow<ScreenRoute>(ScreenRoute.Browser)
+    val currentScreen: StateFlow<ScreenRoute> = _currentScreen.asStateFlow()
 
     private val initialTab = BrowserTab(
         title = "Память",
@@ -100,6 +114,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _transferProgress = MutableStateFlow<TransferProgress?>(null)
     val transferProgress: StateFlow<TransferProgress?> = _transferProgress.asStateFlow()
 
+    private val _activeConflict = MutableStateFlow<FileConflict?>(null)
+    val activeConflict: StateFlow<FileConflict?> = _activeConflict.asStateFlow()
+    private var conflictDeferred: CompletableDeferred<ConflictDecision>? = null
+
+    private val _folderUsage = MutableStateFlow<List<FolderUsageEntry>?>(null)
+    val folderUsage: StateFlow<List<FolderUsageEntry>?> = _folderUsage.asStateFlow()
+
+    private val _syncPreview = MutableStateFlow<Triple<FileLocation, FileLocation, List<SyncCandidate>>?>(null)
+    val syncPreview: StateFlow<Triple<FileLocation, FileLocation, List<SyncCandidate>>?> = _syncPreview.asStateFlow()
+
+    private val _wirelessAdbStatus = MutableStateFlow(
+        WirelessAdbStatus(localIp = EmbeddedFtpServer.getBestLocalIpAddress())
+    )
+    val wirelessAdbStatus: StateFlow<WirelessAdbStatus> = _wirelessAdbStatus.asStateFlow()
+
     private val _rootGranted = MutableStateFlow(false)
     val rootGranted: StateFlow<Boolean> = _rootGranted.asStateFlow()
 
@@ -114,6 +143,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val loadJobs = mutableMapOf<String, Job>()
 
     init {
+        viewModelScope.launch {
+            _screenStack.collect { stack ->
+                _currentScreen.value = stack.lastOrNull() ?: ScreenRoute.Browser
+            }
+        }
         refreshPermissionsAndRoot()
         loadTab(initialTab)
     }
@@ -121,8 +155,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshPermissionsAndRoot() {
         _hasAllFilesAccess.value = FileOpenHelper.hasAllFilesPermission()
         viewModelScope.launch(Dispatchers.IO) {
-            _rootGranted.value = registry.root.isRootGranted()
+            val granted = registry.root.isRootGranted()
+            _rootGranted.value = granted
+            val ip = EmbeddedFtpServer.getBestLocalIpAddress()
+            if (granted) {
+                _wirelessAdbStatus.value = registry.root.getWirelessAdbStatus(ip)
+            } else {
+                _wirelessAdbStatus.value = WirelessAdbStatus(localIp = ip)
+            }
         }
+    }
+
+    fun refreshWirelessAdbStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ip = EmbeddedFtpServer.getBestLocalIpAddress()
+            _wirelessAdbStatus.value = registry.root.getWirelessAdbStatus(ip)
+        }
+    }
+
+    fun setWirelessAdbEnabled(enabled: Boolean, port: Int = 5555) {
+        viewModelScope.launch {
+            val ip = EmbeddedFtpServer.getBestLocalIpAddress()
+            val res = registry.root.setWirelessAdbEnabled(enabled, port, ip)
+            res.onSuccess { status ->
+                _rootGranted.value = true
+                _wirelessAdbStatus.value = status
+                val msg = if (status.isEnabled) {
+                    "Wi-Fi ADB включён: ${status.localIp}:${status.port}"
+                } else {
+                    "Wi-Fi ADB отключён"
+                }
+                showToast(msg)
+            }.onFailure { err ->
+                showToast(err.message ?: "Не удалось переключить Wi-Fi ADB (нужен Root)")
+            }
+        }
+    }
+
+    fun streamDirectoryOverWifiAdb(location: FileLocation) {
+        val isRoot = location is FileLocation.Root
+        val currentCfg = prefs.ftpServerConfig.value
+        prefs.updateFtpServerConfig(
+            currentCfg.copy(
+                rootPath = FormatUtils.normalizeUnixPath(location.path),
+                useRoot = isRoot
+            )
+        )
+        navigateScreen(ScreenRoute.FtpServer)
     }
 
     fun requestRootCheck() {
@@ -131,6 +210,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _rootGranted.value = res.isSuccess
             if (res.isSuccess) {
                 showToast("Root-доступ подтверждён")
+                refreshWirelessAdbStatus()
                 refreshActiveTab()
             } else {
                 showToast(res.exceptionOrNull()?.message ?: "Root не предоставлен")
@@ -211,6 +291,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isSearchActive = false
         )
         replaceTab(updatedTab)
+        _selectedPaths.value = emptySet()
         resetToBrowser()
         loadTab(updatedTab)
     }
@@ -226,6 +307,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val updated = current.copy(
             location = newLoc,
+            title = titleForLocation(newLoc),
             backStack = current.backStack + current.location.path,
             searchQuery = "",
             isSearchActive = false
@@ -255,6 +337,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val updated = current.copy(
                 location = newLoc,
+                title = titleForLocation(newLoc),
                 backStack = if (current.backStack.isNotEmpty()) current.backStack.dropLast(1) else emptyList()
             )
             replaceTab(updated)
@@ -266,6 +349,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshActiveTab() {
         loadTab(activeTab())
+    }
+
+    fun refreshTabsAtLocation(targetLoc: FileLocation) {
+        _tabs.value.filter { it.location == targetLoc }.forEach { loadTab(it) }
     }
 
     private fun replaceTab(tab: BrowserTab) {
@@ -324,6 +411,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _tabContents.value = _tabContents.value + (
                     tab.id to TabContentState(
@@ -367,6 +456,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedPaths.value = visible.map { it.path }.toSet()
     }
 
+    fun invertSelectionInActiveTab() {
+        val tab = activeTab()
+        val raw = _tabContents.value[tab.id]?.items.orEmpty()
+        val visiblePaths = getSortedFilteredItems(tab, raw, settings.value.sortConfig).map { it.path }.toSet()
+        _selectedPaths.value = visiblePaths - _selectedPaths.value
+    }
+
     fun clearSelection() {
         _selectedPaths.value = emptySet()
     }
@@ -382,11 +478,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             navigateInto(item.path)
             return
         }
-        val loc = activeTab().location
+        val tab = activeTab()
+        val loc = tab.location
         val category = FormatUtils.classify(item)
         when (category) {
             FileCategory.TEXT_CODE -> navigateScreen(ScreenRoute.TextEditor(item, loc))
-            FileCategory.IMAGE -> navigateScreen(ScreenRoute.ImageViewer(item, loc))
+            FileCategory.IMAGE -> {
+                val raw = _tabContents.value[tab.id]?.items.orEmpty()
+                val visibleImages = getSortedFilteredItems(tab, raw, settings.value.sortConfig)
+                    .filter { !it.isDirectory && FormatUtils.classify(it) == FileCategory.IMAGE }
+                navigateScreen(ScreenRoute.ImageViewer(item, loc, visibleImages))
+            }
             else -> openExternalFile(item, loc, isApk = category == FileCategory.APK)
         }
     }
@@ -408,7 +510,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // For Root/SFTP/FTP files: copy to app cache first with progress
         activeOperationJob?.cancel()
         activeOperationJob = viewModelScope.launch {
             try {
@@ -419,6 +520,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     FileOpenHelper.openFileWithSystem(context, cachedFile, FormatUtils.guessMimeType(item.name))
                 }
                 res.onFailure { showToast(it.message ?: "Не удалось открыть файл") }
+            } catch (_: CancellationException) {
+                // Cancelled by user
             } catch (e: Exception) {
                 showToast(e.message ?: "Ошибка загрузки файла")
             } finally {
@@ -441,6 +544,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val cached = cacheFileToTemp(item, loc, "Подготовка файла")
                 FileOpenHelper.shareFile(context, cached, FormatUtils.guessMimeType(item.name))
                     .onFailure { showToast(it.message ?: "Ошибка отправки") }
+            } catch (_: CancellationException) {
+                // Cancelled
             } catch (e: Exception) {
                 showToast(e.message ?: "Ошибка")
             } finally {
@@ -453,10 +558,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         withContext(Dispatchers.IO) {
             val context = getApplication<Application>()
             val cacheDir = File(context.cacheDir, "preview_cache").apply { mkdirs() }
-            val outFile = File(cacheDir, item.name)
+            // Prune temp files older than 6 hours so cache doesn't grow unbounded
+            val cutoff = System.currentTimeMillis() - 6L * 3600L * 1000L
+            cacheDir.listFiles()?.forEach { old ->
+                if (old.lastModified() < cutoff) runCatching { old.delete() }
+            }
+            val safeName = item.name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            val outFile = File(cacheDir, safeName)
             val backend = registry.getBackend(loc)
             val total = item.size
             var done = 0L
+            val startNs = System.nanoTime()
             _transferProgress.value = TransferProgress(
                 title = title,
                 currentFile = item.name,
@@ -467,24 +579,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             backend.openInputStream(item.path).getOrThrow().use { input ->
                 outFile.outputStream().use { out ->
                     val buf = ByteArray(65536)
+                    var lastUpdate = 0L
                     while (true) {
+                        ensureActive()
                         val n = input.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         done += n
-                        _transferProgress.value = TransferProgress(
-                            title = title,
-                            currentFile = item.name,
-                            bytesDone = done,
-                            bytesTotal = total,
-                            itemsTotal = 1,
-                            isIndeterminate = total <= 0L
-                        )
+                        val now = System.currentTimeMillis()
+                        if (now - lastUpdate >= 100L) {
+                            lastUpdate = now
+                            val elapsed = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.15)
+                            val speed = (done / elapsed).toLong()
+                            val eta = if (speed > 0L && total > done) (total - done) / speed else -1L
+                            _transferProgress.value = TransferProgress(
+                                title = title,
+                                currentFile = item.name,
+                                bytesDone = done,
+                                bytesTotal = total,
+                                itemsTotal = 1,
+                                isIndeterminate = total <= 0L,
+                                speedBytesPerSec = speed,
+                                etaSeconds = eta
+                            )
+                        }
                     }
                 }
             }
             outFile
         }
+
+    private suspend fun promptUserForConflict(conflict: FileConflict): ConflictDecision {
+        val deferred = CompletableDeferred<ConflictDecision>()
+        withContext(Dispatchers.Main.immediate) {
+            conflictDeferred = deferred
+            _activeConflict.value = conflict
+        }
+        return try {
+            deferred.await()
+        } finally {
+            withContext(Dispatchers.Main.immediate) {
+                if (conflictDeferred === deferred) {
+                    conflictDeferred = null
+                    _activeConflict.value = null
+                }
+            }
+        }
+    }
+
+    fun submitConflictDecision(decision: ConflictDecision) {
+        val def = conflictDeferred
+        conflictDeferred = null
+        _activeConflict.value = null
+        def?.complete(decision)
+    }
 
     fun copyToClipboard(items: List<FileItem>, operation: ClipboardOperation) {
         if (items.isEmpty()) return
@@ -505,29 +653,226 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun pasteClipboardHere() {
         val clip = _clipboard.value ?: return
         val targetLoc = activeTab().location
+        executeClipboardTransfer(
+            clipItems = clip.items,
+            operation = clip.operation,
+            targetLoc = targetLoc,
+            clearClipboardOnMove = true
+        )
+    }
+
+    fun transferToLocation(
+        items: List<FileItem>,
+        operation: ClipboardOperation,
+        targetLoc: FileLocation
+    ) {
+        if (items.isEmpty()) return
+        val srcLoc = activeTab().location
+        val clipItems = items.map { ClipboardItem(it, srcLoc) }
+        _selectedPaths.value = emptySet()
+        executeClipboardTransfer(
+            clipItems = clipItems,
+            operation = operation,
+            targetLoc = targetLoc,
+            clearClipboardOnMove = false
+        )
+    }
+
+    fun downloadToLocalDownloads(items: List<FileItem>) {
+        if (items.isEmpty()) return
+        val downloadsDir = File("/storage/emulated/0/Download").apply { mkdirs() }
+        transferToLocation(
+            items = items,
+            operation = ClipboardOperation.COPY,
+            targetLoc = FileLocation.Local(downloadsDir.absolutePath)
+        )
+    }
+
+    private fun executeClipboardTransfer(
+        clipItems: List<ClipboardItem>,
+        operation: ClipboardOperation,
+        targetLoc: FileLocation,
+        clearClipboardOnMove: Boolean
+    ) {
         activeOperationJob?.cancel()
         activeOperationJob = viewModelScope.launch {
             _transferProgress.value = TransferProgress(
-                title = if (clip.operation == ClipboardOperation.COPY) "Копирование" else "Перемещение",
+                title = if (operation == ClipboardOperation.COPY) "Подготовка копирования..." else "Подготовка перемещения...",
                 isIndeterminate = true
             )
-            val res = transferEngine.transfer(clip.items, clip.operation, targetLoc) { prog ->
-                _transferProgress.value = prog
-            }
+            val res = transferEngine.transfer(
+                items = clipItems,
+                operation = operation,
+                targetLocation = targetLoc,
+                defaultPolicy = settings.value.defaultConflictPolicy,
+                onConflict = { conflict -> promptUserForConflict(conflict) },
+                onProgress = { prog -> _transferProgress.value = prog }
+            )
             _transferProgress.value = null
             res.onSuccess {
-                if (clip.operation == ClipboardOperation.MOVE) {
+                if (clearClipboardOnMove && operation == ClipboardOperation.MOVE) {
                     _clipboard.value = null
                 }
-                showToast("Готово")
+                showToast("Перенос завершён")
                 refreshActiveTab()
+                refreshTabsAtLocation(targetLoc)
             }.onFailure { err ->
-                showToast(err.message ?: "Ошибка операции")
+                if (err !is CancellationException) {
+                    showToast(err.message ?: "Ошибка операции")
+                } else {
+                    showToast("Операция отменена")
+                }
+                refreshActiveTab()
+                refreshTabsAtLocation(targetLoc)
+            }
+        }
+    }
+
+    fun uploadExternalUrisHere(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val context = getApplication<Application>()
+        val targetLoc = activeTab().location
+        activeOperationJob?.cancel()
+        activeOperationJob = viewModelScope.launch {
+            try {
+                val backend = registry.getBackend(targetLoc)
+                val targetDir = FormatUtils.normalizeUnixPath(targetLoc.path)
+                val existingMap = withContext(Dispatchers.IO) {
+                    backend.list(targetDir).getOrElse { emptyList() }.associateBy { it.name }.toMutableMap()
+                }
+                var sticky: ConflictAction? = when (settings.value.defaultConflictPolicy) {
+                    DefaultConflictPolicy.ASK -> null
+                    DefaultConflictPolicy.OVERWRITE -> ConflictAction.OVERWRITE
+                    DefaultConflictPolicy.SKIP -> ConflictAction.SKIP
+                    DefaultConflictPolicy.KEEP_BOTH -> ConflictAction.KEEP_BOTH
+                }
+
+                data class UriEntry(val uri: Uri, val name: String, val size: Long)
+                val resolved = uris.mapIndexed { idx, u ->
+                    var displayName = "upload_${idx + 1}"
+                    var size = -1L
+                    runCatching {
+                        context.contentResolver.query(u, null, null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                                    displayName = cursor.getString(nameIdx)
+                                }
+                                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                                    size = cursor.getLong(sizeIdx)
+                                }
+                            }
+                        }
+                    }
+                    UriEntry(u, FormatUtils.fileNameFromPath(displayName), size.coerceAtLeast(0L))
+                }
+
+                val totalBytes = resolved.sumOf { it.size }
+                var doneBytes = 0L
+                val startNs = System.nanoTime()
+
+                for ((index, entry) in resolved.withIndex()) {
+                    ensureActive()
+                    var destName = entry.name
+                    val existing = existingMap[destName]
+                    if (existing != null) {
+                        val sourceDummy = FileItem(
+                            name = entry.name,
+                            path = entry.uri.toString(),
+                            isDirectory = false,
+                            size = entry.size,
+                            lastModified = System.currentTimeMillis()
+                        )
+                        val action = sticky ?: run {
+                            val dec = promptUserForConflict(
+                                FileConflict(
+                                    sourceItem = sourceDummy,
+                                    existingItem = existing,
+                                    destPath = FormatUtils.joinUnixPath(targetDir, destName),
+                                    targetSourceType = backend.sourceType,
+                                    canResume = false
+                                )
+                            )
+                            if (dec.applyToAll) sticky = dec.action
+                            dec.action
+                        }
+                        when (action) {
+                            ConflictAction.SKIP -> continue
+                            ConflictAction.CANCEL -> throw CancellationException("Отменено")
+                            ConflictAction.KEEP_BOTH -> {
+                                val dot = destName.lastIndexOf('.')
+                                val (base, ext) = if (dot > 0) destName.substring(0, dot) to destName.substring(dot) else destName to ""
+                                var i = 1
+                                while (existingMap.containsKey("$base (копия${if (i > 1) " $i" else ""})$ext")) i++
+                                destName = "$base (копия${if (i > 1) " $i" else ""})$ext"
+                            }
+                            ConflictAction.OVERWRITE, ConflictAction.RESUME -> {
+                                if (existing.isDirectory) {
+                                    backend.delete(listOf(existing)).getOrThrow()
+                                }
+                            }
+                        }
+                    }
+
+                    val destPath = FormatUtils.joinUnixPath(targetDir, destName)
+                    withContext(Dispatchers.IO) {
+                        val inStream = context.contentResolver.openInputStream(entry.uri)
+                            ?: throw IOException("Не удалось прочитать выбранный файл ${entry.name}")
+                        inStream.use { input ->
+                            backend.openOutputStream(destPath, entry.size).getOrThrow().use { output ->
+                                val buf = ByteArray(65536)
+                                while (true) {
+                                    ensureActive()
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    output.write(buf, 0, n)
+                                    doneBytes += n
+                                    val elapsed = ((System.nanoTime() - startNs) / 1_000_000_000.0).coerceAtLeast(0.15)
+                                    val speed = (doneBytes / elapsed).toLong()
+                                    val eta = if (speed > 0L && totalBytes > doneBytes) (totalBytes - doneBytes) / speed else -1L
+                                    _transferProgress.value = TransferProgress(
+                                        title = "Загрузка файлов",
+                                        currentFile = destName,
+                                        bytesDone = doneBytes,
+                                        bytesTotal = totalBytes,
+                                        itemsDone = index,
+                                        itemsTotal = resolved.size,
+                                        isIndeterminate = totalBytes <= 0L,
+                                        speedBytesPerSec = speed,
+                                        etaSeconds = eta
+                                    )
+                                }
+                                output.flush()
+                            }
+                        }
+                    }
+                    existingMap[destName] = FileItem(
+                        name = destName,
+                        path = destPath,
+                        isDirectory = false,
+                        size = entry.size,
+                        sourceType = backend.sourceType
+                    )
+                }
+                showToast("Файлы загружены")
+                refreshActiveTab()
+            } catch (_: CancellationException) {
+                showToast("Загрузка отменена")
+                refreshActiveTab()
+            } catch (e: Exception) {
+                showToast(e.message ?: "Ошибка загрузки")
+                refreshActiveTab()
+            } finally {
+                _transferProgress.value = null
             }
         }
     }
 
     fun cancelActiveOperation() {
+        conflictDeferred?.complete(ConflictDecision(ConflictAction.CANCEL))
+        conflictDeferred = null
+        _activeConflict.value = null
         activeOperationJob?.cancel()
         _transferProgress.value = null
         showToast("Операция отменена")
@@ -561,6 +906,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun createSymlink(linkName: String, targetPath: String) {
+        val cleanName = linkName.trim()
+        val cleanTarget = targetPath.trim()
+        if (cleanName.isEmpty() || cleanTarget.isEmpty()) return
+        val loc = activeTab().location
+        val linkFull = FormatUtils.joinUnixPath(loc.path, cleanName)
+        viewModelScope.launch {
+            val res = registry.getBackend(loc).createSymlink(linkFull, cleanTarget)
+            res.onSuccess {
+                showToast("Симлинк создан: $cleanName → $cleanTarget")
+                refreshActiveTab()
+            }.onFailure {
+                showToast(it.message ?: "Не удалось создать симлинк")
+            }
+        }
+    }
+
     fun renameItem(item: FileItem, newName: String) {
         val trimmed = newName.trim()
         if (trimmed.isEmpty() || trimmed == item.name) return
@@ -573,6 +935,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure {
                 showToast(it.message ?: "Ошибка переименования")
             }
+        }
+    }
+
+    fun batchRenameItems(
+        items: List<FileItem>,
+        prefix: String,
+        suffix: String,
+        findText: String,
+        replaceText: String,
+        addIndex: Boolean
+    ) {
+        if (items.isEmpty()) return
+        val loc = activeTab().location
+        viewModelScope.launch {
+            val backend = registry.getBackend(loc)
+            var okCount = 0
+            val padWidth = items.size.toString().length.coerceAtLeast(2)
+            items.forEachIndexed { index, item ->
+                val dot = if (!item.isDirectory) item.name.lastIndexOf('.') else -1
+                val (base, ext) = if (dot > 0) {
+                    item.name.substring(0, dot) to item.name.substring(dot)
+                } else {
+                    item.name to ""
+                }
+                val replacedBase = if (findText.isNotEmpty()) {
+                    base.replace(findText, replaceText)
+                } else base
+                val numPart = if (addIndex) "_${(index + 1).toString().padStart(padWidth, '0')}" else ""
+                val newName = "$prefix$replacedBase$suffix$numPart$ext".trim()
+                if (newName.isNotEmpty() && newName != item.name) {
+                    if (backend.rename(item, newName).isSuccess) okCount++
+                }
+            }
+            _selectedPaths.value = emptySet()
+            showToast("Переименовано: $okCount из ${items.size}")
+            refreshActiveTab()
         }
     }
 
@@ -622,18 +1020,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("Архив создан: $finalName")
                 refreshActiveTab()
             }.onFailure {
-                showToast(it.message ?: "Ошибка архивации")
+                if (it !is CancellationException) {
+                    showToast(it.message ?: "Ошибка архивации")
+                }
             }
         }
     }
 
     fun extractArchive(item: FileItem) {
         val loc = activeTab().location
-        val folderName = item.name.substringBeforeLast('.', item.name + "_extracted")
+        val lower = item.name.lowercase(Locale.ROOT)
+        val folderName = when {
+            lower.endsWith(".tar.gz") -> item.name.dropLast(7)
+            else -> item.name.substringBeforeLast('.', item.name + "_extracted")
+        }.ifBlank { item.name + "_extracted" }
         val targetDir = FormatUtils.joinUnixPath(loc.path, folderName)
         activeOperationJob?.cancel()
         activeOperationJob = viewModelScope.launch {
-            val res = transferEngine.extractZip(item, loc, targetDir) { prog ->
+            val res = transferEngine.extractArchive(item, loc, targetDir) { prog ->
                 _transferProgress.value = prog
             }
             _transferProgress.value = null
@@ -641,7 +1045,104 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("Распаковано в $folderName")
                 refreshActiveTab()
             }.onFailure {
-                showToast(it.message ?: "Ошибка распаковки")
+                if (it !is CancellationException) {
+                    showToast(it.message ?: "Ошибка распаковки")
+                }
+            }
+        }
+    }
+
+    fun analyzeActiveFolder() {
+        val loc = activeTab().location
+        activeOperationJob?.cancel()
+        activeOperationJob = viewModelScope.launch {
+            _transferProgress.value = TransferProgress(
+                title = "Анализ занятого места",
+                currentFile = loc.path,
+                isIndeterminate = true
+            )
+            val res = transferEngine.analyzeDirectoryUsage(loc) { name ->
+                _transferProgress.value = TransferProgress(
+                    title = "Анализ занятого места",
+                    currentFile = name,
+                    isIndeterminate = true
+                )
+            }
+            _transferProgress.value = null
+            res.onSuccess { entries ->
+                _folderUsage.value = entries
+            }.onFailure {
+                if (it !is CancellationException) {
+                    showToast(it.message ?: "Ошибка анализа папки")
+                }
+            }
+        }
+    }
+
+    fun dismissFolderUsage() {
+        _folderUsage.value = null
+    }
+
+    fun scanSyncWithLocation(targetLocation: FileLocation) {
+        val srcLoc = activeTab().location
+        if (srcLoc == targetLocation) {
+            showToast("Выберите другую папку или вкладку для синхронизации")
+            return
+        }
+        activeOperationJob?.cancel()
+        activeOperationJob = viewModelScope.launch {
+            _transferProgress.value = TransferProgress(
+                title = "Сравнение каталогов...",
+                currentFile = srcLoc.path,
+                isIndeterminate = true
+            )
+            val res = transferEngine.scanFolderSync(srcLoc, targetLocation) { rel ->
+                _transferProgress.value = TransferProgress(
+                    title = "Сравнение каталогов...",
+                    currentFile = rel,
+                    isIndeterminate = true
+                )
+            }
+            _transferProgress.value = null
+            res.onSuccess { list ->
+                if (list.isEmpty()) {
+                    showToast("Папки полностью синхронизированы (отличий нет)")
+                } else {
+                    _syncPreview.value = Triple(srcLoc, targetLocation, list)
+                }
+            }.onFailure {
+                if (it !is CancellationException) {
+                    showToast(it.message ?: "Ошибка сравнения папок")
+                }
+            }
+        }
+    }
+
+    fun dismissSyncPreview() {
+        _syncPreview.value = null
+    }
+
+    fun executeSyncPreview(selectedCandidates: List<SyncCandidate>) {
+        val preview = _syncPreview.value ?: return
+        _syncPreview.value = null
+        val (srcLoc, dstLoc, _) = preview
+        activeOperationJob?.cancel()
+        activeOperationJob = viewModelScope.launch {
+            val res = transferEngine.executeFolderSync(
+                candidates = selectedCandidates,
+                sourceLocation = srcLoc,
+                targetLocation = dstLoc,
+                onProgress = { prog -> _transferProgress.value = prog }
+            )
+            _transferProgress.value = null
+            res.onSuccess { count ->
+                showToast("Синхронизировано файлов: $count")
+                refreshTabsAtLocation(dstLoc)
+                refreshActiveTab()
+            }.onFailure {
+                if (it !is CancellationException) {
+                    showToast(it.message ?: "Ошибка синхронизации")
+                }
             }
         }
     }
@@ -689,7 +1190,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun computeFileHashes(item: FileItem, location: FileLocation): Result<Pair<String, String>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val stream = registry.getBackend(location).openInputStream(item.path).getOrThrow()
+                val backend = registry.getBackend(location)
+                if (backend is SftpFileSystem) {
+                    val fast = backend.computeRemoteHashesFast(item.path)
+                    if (fast != null) return@runCatching fast
+                }
+                val stream = backend.openInputStream(item.path).getOrThrow()
                 stream.use { FormatUtils.computeHashes(it) }
             }
         }
@@ -708,6 +1214,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateConfirmDelete(enabled: Boolean) {
         prefs.updateSettings { it.copy(confirmDelete = enabled) }
+    }
+
+    fun updateDefaultConflictPolicy(policy: DefaultConflictPolicy) {
+        prefs.updateSettings { it.copy(defaultConflictPolicy = policy) }
     }
 
     fun addCurrentToBookmarks() {
@@ -733,16 +1243,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.removeBookmark(id)
     }
 
-    // Remote profiles & SSH
+    // Remote profiles & SSH / ADB
     fun saveRemoteProfile(profile: RemoteProfile) {
         registry.invalidateRemote(profile.id)
+        _sshSessions.remove(profile.id)?.close()
         prefs.saveProfile(profile)
+        // Refresh any open tab bound to this profile
+        _tabs.value.filter {
+            it.location is FileLocation.Remote && it.location.profileId == profile.id
+        }.forEach { tab ->
+            val updated = tab.copy(title = profile.name)
+            replaceTab(updated)
+            loadTab(updated)
+        }
+    }
+
+    fun duplicateRemoteProfile(profile: RemoteProfile) {
+        val copy = profile.copy(
+            id = java.util.UUID.randomUUID().toString(),
+            name = "${profile.name} (копия)"
+        )
+        prefs.saveProfile(copy)
+        showToast("Профиль дублирован")
     }
 
     fun deleteRemoteProfile(id: String) {
         registry.invalidateRemote(id)
         _sshSessions.remove(id)?.close()
         prefs.deleteProfile(id)
+
+        // Close or redirect tabs referencing the deleted profile
+        val currentTabs = _tabs.value
+        val remaining = currentTabs.filterNot {
+            it.location is FileLocation.Remote && it.location.profileId == id
+        }
+        val closedIds = currentTabs.filter {
+            it.location is FileLocation.Remote && it.location.profileId == id
+        }.map { it.id }
+        closedIds.forEach { tabId ->
+            loadJobs.remove(tabId)?.cancel()
+            _tabContents.value = _tabContents.value - tabId
+        }
+        if (remaining.isEmpty()) {
+            val fallback = BrowserTab(
+                title = "Память",
+                location = FileLocation.Local("/storage/emulated/0")
+            )
+            _tabs.value = listOf(fallback)
+            _activeTabIndex.value = 0
+            loadTab(fallback)
+        } else if (remaining.size != currentTabs.size) {
+            _tabs.value = remaining
+            _activeTabIndex.value = _activeTabIndex.value.coerceIn(0, remaining.lastIndex)
+        }
     }
 
     suspend fun testRemoteProfile(profile: RemoteProfile): Result<String> {
@@ -762,6 +1315,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.close()
                     }
                 }
+            RemoteProtocol.ADB_WIFI -> AdbFileSystem(profile, prefs).let {
+                try {
+                    it.testConnection()
+                } finally {
+                    it.close()
+                }
+            }
         }
     }
 
@@ -794,7 +1354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _sshSessions.remove(profileId)?.close()
     }
 
-    // Embedded FTP Server
+    // Embedded Wi-Fi / ADB FTP & HTTP Stream Server
     fun updateFtpServerConfig(config: FtpServerConfig) {
         prefs.updateFtpServerConfig(config)
     }
@@ -809,14 +1369,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun titleForLocation(location: FileLocation): String {
         return when (location) {
-            is FileLocation.Local -> if (location.path == "/storage/emulated/0") "Память" else FormatUtils.fileNameFromPath(location.path)
+            is FileLocation.Local -> if (location.path == "/storage/emulated/0") {
+                "Память"
+            } else {
+                FormatUtils.fileNameFromPath(location.path)
+            }
             is FileLocation.Root -> "Root ${location.path}"
-            is FileLocation.Remote -> prefs.getProfile(location.profileId)?.name ?: "Сеть"
+            is FileLocation.Remote -> {
+                val profName = prefs.getProfile(location.profileId)?.name ?: "Сеть"
+                val leaf = FormatUtils.fileNameFromPath(location.path)
+                if (leaf == "/" || leaf.isBlank()) profName else "$profName:$leaf"
+            }
         }
     }
 
     fun showToast(msg: String) {
-        Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onCleared() {
