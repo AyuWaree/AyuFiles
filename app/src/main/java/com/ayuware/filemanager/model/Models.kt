@@ -8,7 +8,8 @@ enum class SourceType {
     ROOT,
     FTP,
     FTPS,
-    SFTP
+    SFTP,
+    ADB
 }
 
 data class FileItem(
@@ -33,14 +34,16 @@ enum class RemoteProtocol(val label: String, val defaultPort: Int) {
     SSH("SSH Терминал", 22),
     FTP("FTP", 21),
     FTPS_EXPLICIT("FTPS (Explicit TLS)", 21),
-    FTPS_IMPLICIT("FTPS (Implicit TLS)", 990)
+    FTPS_IMPLICIT("FTPS (Implicit TLS)", 990),
+    ADB_WIFI("Wi-Fi ADB (Root / Shell)", 5555)
 }
 
 @Serializable
 enum class AuthType(val label: String) {
     PASSWORD("Пароль"),
     PRIVATE_KEY("SSH-ключ"),
-    ANONYMOUS("Анонимно")
+    ANONYMOUS("Анонимно"),
+    ADB_KEY("RSA-ключ ADB")
 }
 
 @Serializable
@@ -57,7 +60,10 @@ data class RemoteProfile(
     val keyPassphrase: String = "",
     val initialPath: String = "/",
     val passiveMode: Boolean = true,
-    val charset: String = "UTF-8"
+    val charset: String = "UTF-8",
+    val useRoot: Boolean = true,
+    val keepAliveSeconds: Int = 30,
+    val connectTimeoutMs: Int = 15000
 )
 
 @Serializable
@@ -114,6 +120,35 @@ data class ClipboardState(
     val items: List<ClipboardItem>
 )
 
+enum class ConflictAction {
+    OVERWRITE,
+    SKIP,
+    KEEP_BOTH,
+    RESUME,
+    CANCEL
+}
+
+data class ConflictDecision(
+    val action: ConflictAction,
+    val applyToAll: Boolean = false
+)
+
+data class FileConflict(
+    val sourceItem: FileItem,
+    val existingItem: FileItem,
+    val destPath: String,
+    val targetSourceType: SourceType,
+    val canResume: Boolean
+)
+
+@Serializable
+enum class DefaultConflictPolicy(val label: String) {
+    ASK("Всегда спрашивать"),
+    OVERWRITE("Всегда заменять"),
+    SKIP("Пропускать существующие"),
+    KEEP_BOTH("Сохранять оба (копия)")
+}
+
 data class TransferProgress(
     val title: String,
     val currentFile: String = "",
@@ -121,7 +156,9 @@ data class TransferProgress(
     val bytesTotal: Long = 0L,
     val itemsDone: Int = 0,
     val itemsTotal: Int = 0,
-    val isIndeterminate: Boolean = false
+    val isIndeterminate: Boolean = false,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = -1L
 )
 
 @Serializable
@@ -145,7 +182,11 @@ data class FtpServerConfig(
     val allowAnonymous: Boolean = false,
     val username: String = "ayu",
     val password: String = "1234",
-    val readOnly: Boolean = false
+    val readOnly: Boolean = false,
+    val useRoot: Boolean = false,
+    val adbLocalOnly: Boolean = false,
+    val enableHttpStream: Boolean = true,
+    val httpPort: Int = 8080
 )
 
 @Serializable
@@ -153,7 +194,8 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val useDynamicColor: Boolean = false,
     val sortConfig: SortConfig = SortConfig(),
-    val confirmDelete: Boolean = true
+    val confirmDelete: Boolean = true,
+    val defaultConflictPolicy: DefaultConflictPolicy = DefaultConflictPolicy.ASK
 )
 
 enum class FileCategory {
@@ -167,3 +209,32 @@ enum class FileCategory {
     PDF_DOC,
     BINARY
 }
+
+data class FolderUsageEntry(
+    val item: FileItem,
+    val totalBytes: Long,
+    val fileCount: Int,
+    val fraction: Float
+)
+
+enum class SyncReason(val label: String) {
+    NEW_FILE("Новый файл"),
+    NEWER("Новее на источнике"),
+    SIZE_DIFF("Отличается размер")
+}
+
+data class SyncCandidate(
+    val sourceItem: FileItem,
+    val relativePath: String,
+    val destPath: String,
+    val existingItem: FileItem?,
+    val reason: SyncReason,
+    val selected: Boolean = true
+)
+
+data class WirelessAdbStatus(
+    val isEnabled: Boolean = false,
+    val port: Int = 5555,
+    val localIp: String = "127.0.0.1",
+    val isAdBdRunning: Boolean = false
+)
