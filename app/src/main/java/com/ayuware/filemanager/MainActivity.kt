@@ -76,7 +76,7 @@ class MainActivity : ComponentActivity() {
                     is ScreenRoute.SshTerminal -> SshTerminalScreen(vm, route.profileId)
                     is ScreenRoute.FtpServer -> FtpServerScreen(vm)
                     is ScreenRoute.TextEditor -> TextEditorScreen(vm, route.item, route.location)
-                    is ScreenRoute.ImageViewer -> ImageViewerScreen(vm, route.item, route.location)
+                    is ScreenRoute.ImageViewer -> ImageViewerScreen(vm, route.item, route.location, route.siblings)
                     is ScreenRoute.Settings -> SettingsScreen(vm)
                 }
             }

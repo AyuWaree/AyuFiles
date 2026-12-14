@@ -11,7 +11,7 @@ class AppContainer(app: Application) {
     val prefs = AppPreferences(app)
     val fsRegistry = FileSystemRegistry(prefs)
     val transferEngine = FileTransferEngine(fsRegistry)
-    val ftpServer = EmbeddedFtpServer()
+    val ftpServer = EmbeddedFtpServer(fsRegistry)
 }
 
 class AyuFilesApp : Application() {
