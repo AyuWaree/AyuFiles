@@ -74,6 +74,7 @@ object AyuColors {
     val RootAccent = Color(0xFFEF4444)
     val SftpAccent = Color(0xFF10B981)
     val FtpAccent = Color(0xFF3B82F6)
+    val AdbAccent = Color(0xFF14B8A6)
     val CodeAccent = Color(0xFF8B5CF6)
     val ArchiveAccent = Color(0xFFF97316)
     val ApkAccent = Color(0xFF22C55E)
