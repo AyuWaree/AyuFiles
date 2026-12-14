@@ -7,14 +7,20 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.PhoneAndroid
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.Usb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -26,12 +32,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -42,14 +50,22 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.ayuware.filemanager.model.Bookmark
+import com.ayuware.filemanager.model.BrowserTab
+import com.ayuware.filemanager.model.ConflictAction
+import com.ayuware.filemanager.model.ConflictDecision
+import com.ayuware.filemanager.model.FileConflict
 import com.ayuware.filemanager.model.FileItem
 import com.ayuware.filemanager.model.FileLocation
+import com.ayuware.filemanager.model.FolderUsageEntry
 import com.ayuware.filemanager.model.RemoteProfile
 import com.ayuware.filemanager.model.RemoteProtocol
 import com.ayuware.filemanager.model.SortConfig
 import com.ayuware.filemanager.model.SortField
 import com.ayuware.filemanager.model.SourceType
+import com.ayuware.filemanager.model.SyncCandidate
 import com.ayuware.filemanager.model.TransferProgress
 import com.ayuware.filemanager.util.FormatUtils
 import kotlinx.coroutines.launch
@@ -89,6 +105,47 @@ fun TextInputDialog(
 }
 
 @Composable
+fun CreateSymlinkDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (linkName: String, targetPath: String) -> Unit
+) {
+    var linkName by remember { mutableStateOf("") }
+    var targetPath by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Создать символическую ссылку") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = linkName,
+                    onValueChange = { linkName = it },
+                    label = { Text("Имя новой ссылки") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = targetPath,
+                    onValueChange = { targetPath = it },
+                    label = { Text("Целевой путь (куда ведёт)") },
+                    placeholder = { Text("/data/local/tmp/file") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(linkName.trim(), targetPath.trim()) },
+                enabled = linkName.trim().isNotEmpty() && targetPath.trim().isNotEmpty()
+            ) { Text("Создать") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+}
+
+@Composable
 fun DeleteConfirmDialog(
     items: List<FileItem>,
     onDismiss: () -> Unit,
@@ -117,6 +174,460 @@ fun DeleteConfirmDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+}
+
+@Composable
+fun FileConflictDialog(
+    conflict: FileConflict,
+    onDecision: (ConflictDecision) -> Unit
+) {
+    var applyToAll by remember(conflict.destPath) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = {},
+        title = { Text("Файл уже существует") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "В назначении (${conflict.targetSourceType.name}) уже есть объект с таким именем:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    conflict.destPath,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Новый (источник):", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            "${if (conflict.sourceItem.isDirectory) "Папка" else FormatUtils.formatSize(conflict.sourceItem.size)} • ${FormatUtils.formatDate(conflict.sourceItem.lastModified)}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        HorizontalDivider()
+                        Text("Существующий (назначение):", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
+                        Text(
+                            "${if (conflict.existingItem.isDirectory) "Папка" else FormatUtils.formatSize(conflict.existingItem.size)} • ${FormatUtils.formatDate(conflict.existingItem.lastModified)}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { applyToAll = !applyToAll },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(checked = applyToAll, onCheckedChange = { applyToAll = it })
+                    Text("Применить ко всем конфликтам", style = MaterialTheme.typography.bodyMedium)
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { onDecision(ConflictDecision(ConflictAction.OVERWRITE, applyToAll)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Заменить") }
+
+                    if (conflict.canResume) {
+                        OutlinedButton(
+                            onClick = { onDecision(ConflictDecision(ConflictAction.RESUME, applyToAll)) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Докачать с ${FormatUtils.formatSize(conflict.existingItem.size)}")
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { onDecision(ConflictDecision(ConflictAction.KEEP_BOTH, applyToAll)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Сохранить оба (добавить «копия»)") }
+
+                    OutlinedButton(
+                        onClick = { onDecision(ConflictDecision(ConflictAction.SKIP, applyToAll)) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Пропустить") }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = { onDecision(ConflictDecision(ConflictAction.CANCEL, false)) }) {
+                Text("Прервать всё", color = MaterialTheme.colorScheme.error)
+            }
+        }
+    )
+}
+
+@Composable
+fun BatchRenameDialog(
+    items: List<FileItem>,
+    onDismiss: () -> Unit,
+    onApply: (prefix: String, suffix: String, find: String, replace: String, addIndex: Boolean) -> Unit
+) {
+    var prefix by remember { mutableStateOf("") }
+    var suffix by remember { mutableStateOf("") }
+    var findText by remember { mutableStateOf("") }
+    var replaceText by remember { mutableStateOf("") }
+    var addIndex by remember { mutableStateOf(true) }
+
+    val previewFirst = remember(items, prefix, suffix, findText, replaceText, addIndex) {
+        val sample = items.firstOrNull() ?: return@remember ""
+        val dot = if (!sample.isDirectory) sample.name.lastIndexOf('.') else -1
+        val (base, ext) = if (dot > 0) sample.name.substring(0, dot) to sample.name.substring(dot) else sample.name to ""
+        val rep = if (findText.isNotEmpty()) base.replace(findText, replaceText) else base
+        val pad = items.size.toString().length.coerceAtLeast(2)
+        val idx = if (addIndex) "_${"1".padStart(pad, '0')}" else ""
+        "$prefix$rep$suffix$idx$ext"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Групповое переименование (${items.size})") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = prefix,
+                    onValueChange = { prefix = it },
+                    label = { Text("Префикс") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = suffix,
+                    onValueChange = { suffix = it },
+                    label = { Text("Суффикс (перед расширением)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = findText,
+                        onValueChange = { findText = it },
+                        label = { Text("Найти") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = replaceText,
+                        onValueChange = { replaceText = it },
+                        label = { Text("Заменить") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Добавить нумерацию (_01, _02...)")
+                    Switch(checked = addIndex, onCheckedChange = { addIndex = it })
+                }
+                if (previewFirst.isNotEmpty()) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("Пример:", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                "${items.first().name} → $previewFirst",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onApply(prefix, suffix, findText, replaceText, addIndex) }) {
+                Text("Переименовать")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+}
+
+@Composable
+fun FolderUsageDialog(
+    entries: List<FolderUsageEntry>,
+    onNavigateInto: (FileItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val totalSum = remember(entries) { entries.sumOf { it.totalBytes } }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Анализ размера каталога") },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "Всего занято: ${FormatUtils.formatSize(totalSum)} • Объектов: ${entries.size}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(entries, key = { it.item.path }) { entry ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = entry.item.isDirectory) {
+                                    onNavigateInto(entry.item)
+                                }
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        if (entry.item.isDirectory) Icons.Outlined.Folder else Icons.Outlined.InsertDriveFile,
+                                        null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        entry.item.name,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
+                                Text(
+                                    FormatUtils.formatSize(entry.totalBytes),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            LinearProgressIndicator(
+                                progress = { entry.fraction },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "${(entry.fraction * 100f).toInt()}% • файлов: ${entry.fileCount}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Закрыть") }
+        }
+    )
+}
+
+@Composable
+fun SyncTargetPickerDialog(
+    tabs: List<BrowserTab>,
+    activeTabId: String,
+    bookmarks: List<Bookmark>,
+    onSelectTarget: (FileLocation) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val otherTabs = tabs.filter { it.id != activeTabId }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Выберите папку назначения") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "Сравнение и односторонняя синхронизация (текущая папка → выбранная):",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                if (otherTabs.isNotEmpty()) {
+                    Text("Открытые вкладки", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    otherTabs.forEach { t ->
+                        ListItem(
+                            headlineContent = { Text(t.title) },
+                            supportingContent = { Text(t.location.path, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.clickable { onSelectTarget(t.location) }
+                        )
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                }
+                Text("Закладки", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                bookmarks.forEach { bm ->
+                    ListItem(
+                        headlineContent = { Text(bm.name) },
+                        supportingContent = { Text(bm.location.path, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        modifier = Modifier.clickable { onSelectTarget(bm.location) }
+                    )
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+}
+
+@Composable
+fun SyncPreviewDialog(
+    sourceLocation: FileLocation,
+    targetLocation: FileLocation,
+    candidates: List<SyncCandidate>,
+    onStartSync: (List<SyncCandidate>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val items = remember(candidates) { mutableStateListOf<SyncCandidate>().apply { addAll(candidates) } }
+    val selectedCount = items.count { it.selected }
+    val totalSelectedBytes = items.filter { it.selected }.sumOf { it.sourceItem.size.coerceAtLeast(0L) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Синхронизация (${items.size} изм.)") },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "${sourceLocation.path} → ${targetLocation.path}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Выбрано: $selectedCount (${FormatUtils.formatSize(totalSelectedBytes)})",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    TextButton(onClick = {
+                        val nextSel = selectedCount < items.size
+                        for (i in items.indices) {
+                            items[i] = items[i].copy(selected = nextSel)
+                        }
+                    }) {
+                        Text(if (selectedCount < items.size) "Выбрать все" else "Снять все")
+                    }
+                }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                ) {
+                    items(items.size) { idx ->
+                        val c = items[idx]
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { items[idx] = c.copy(selected = !c.selected) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = c.selected,
+                                onCheckedChange = { items[idx] = c.copy(selected = it) }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(c.relativePath, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "${c.reason.label} • ${FormatUtils.formatSize(c.sourceItem.size)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onStartSync(items.toList()) },
+                enabled = selectedCount > 0
+            ) {
+                Text("Синхронизировать")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+}
+
+@Composable
+fun TransferToTabDialog(
+    tabs: List<BrowserTab>,
+    activeTabId: String,
+    itemCount: Int,
+    onTransfer: (target: FileLocation, isMove: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val others = tabs.filter { it.id != activeTabId }
+    var isMove by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Отправить в другую вкладку ($itemCount)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Режим перемещения (удалить исходные)")
+                    Switch(checked = isMove, onCheckedChange = { isMove = it })
+                }
+                HorizontalDivider()
+                if (others.isEmpty()) {
+                    Text(
+                        "Откройте ещё одну вкладку (например, SFTP, FTP, Root или Wi-Fi ADB) для быстрого переноса.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    others.forEach { tab ->
+                        ListItem(
+                            headlineContent = { Text(tab.title) },
+                            supportingContent = { Text(tab.location.path, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = Modifier.clickable { onTransfer(tab.location, isMove) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Закрыть") }
         }
     )
 }
@@ -197,7 +708,7 @@ fun SortDialog(
 @Composable
 fun PermissionsDialog(
     item: FileItem,
-    isRoot: Boolean,
+    supportsOwnerAndRecursive: Boolean,
     onDismiss: () -> Unit,
     onApply: (octal: String, owner: String, group: String, recursive: Boolean) -> Unit
 ) {
@@ -244,33 +755,33 @@ fun PermissionsDialog(
                     onX = { toggleBit(0x001) }
                 )
 
-                if (isRoot) {
+                if (supportsOwnerAndRecursive) {
                     HorizontalDivider()
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = ownerText,
                             onValueChange = { ownerText = it },
-                            label = { Text("Owner") },
+                            label = { Text("Owner / UID") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                         OutlinedTextField(
                             value = groupText,
                             onValueChange = { groupText = it },
-                            label = { Text("Group") },
+                            label = { Text("Group / GID") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                     }
-                    if (item.isDirectory) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Применить рекурсивно (-R)")
-                            Switch(checked = recursive, onCheckedChange = { recursive = it })
-                        }
+                }
+                if (item.isDirectory) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Применить рекурсивно (-R)")
+                        Switch(checked = recursive, onCheckedChange = { recursive = it })
                     }
                 }
             }
@@ -444,7 +955,7 @@ fun NewTabDialog(
                 if (fileProfiles.isNotEmpty()) {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     Text(
-                        "Серверы FTP / SFTP",
+                        "Серверы FTP / SFTP / Wi-Fi ADB",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
@@ -453,7 +964,12 @@ fun NewTabDialog(
                         ListItem(
                             headlineContent = { Text(profile.name) },
                             supportingContent = { Text("${profile.protocol.label} • ${profile.host}:${profile.port}") },
-                            leadingContent = { Icon(Icons.Outlined.Cloud, null) },
+                            leadingContent = {
+                                Icon(
+                                    if (profile.protocol == RemoteProtocol.ADB_WIFI) Icons.Outlined.Usb else Icons.Outlined.Cloud,
+                                    null
+                                )
+                            },
                             modifier = Modifier.clickable {
                                 onSelectLocation(
                                     FileLocation.Remote(profile.id, profile.initialPath.ifBlank { "/" }),
@@ -488,6 +1004,7 @@ fun TransferProgressDialog(
                     Text(
                         progress.currentFile,
                         maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
@@ -512,6 +1029,27 @@ fun TransferProgressDialog(
                                 "${progress.itemsDone} / ${progress.itemsTotal}",
                                 style = MaterialTheme.typography.bodySmall
                             )
+                        }
+                    }
+                    val speedStr = FormatUtils.formatSpeed(progress.speedBytesPerSec)
+                    val etaStr = FormatUtils.formatEta(progress.etaSeconds)
+                    if (speedStr.isNotEmpty() || etaStr.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                speedStr,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (etaStr.isNotEmpty()) {
+                                Text(
+                                    "Осталось: $etaStr",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
