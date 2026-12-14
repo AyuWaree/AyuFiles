@@ -21,7 +21,7 @@ object FormatUtils {
         "sh", "bash", "zsh", "rc", "kt", "kts", "java", "py", "js",
         "ts", "tsx", "jsx", "c", "cpp", "h", "hpp", "rs", "go", "rb",
         "php", "html", "htm", "css", "scss", "sql", "csv", "gradle",
-        "pro", "gitignore", "makefile", "service", "rules"
+        "pro", "gitignore", "makefile", "service", "rules", "bat", "ps1"
     )
 
     private val imageExtensions = setOf(
@@ -63,15 +63,43 @@ object FormatUtils {
         }
     }
 
+    fun formatSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return ""
+        return "${formatSize(bytesPerSec)}/с"
+    }
+
+    fun formatEta(seconds: Long): String {
+        if (seconds < 0L || seconds > 86_400L) return ""
+        val mins = seconds / 60
+        val secs = seconds % 60
+        return if (mins >= 60) {
+            val hrs = mins / 60
+            String.format(Locale.US, "%d:%02d:%02d", hrs, mins % 60, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        }
+    }
+
     fun formatDate(epochMillis: Long): String {
         if (epochMillis <= 0L) return "—"
         return dateFormatter.get()?.format(Date(epochMillis)) ?: "—"
     }
 
     fun getExtension(name: String): String {
+        val lower = name.lowercase(Locale.ROOT)
+        if (lower.endsWith(".tar.gz")) return "tgz"
         val dot = name.lastIndexOf('.')
         if (dot <= 0 || dot == name.lastIndex) return ""
         return name.substring(dot + 1).lowercase(Locale.ROOT)
+    }
+
+    fun isExtractableArchive(name: String): Boolean {
+        val lower = name.lowercase(Locale.ROOT)
+        return lower.endsWith(".zip") ||
+            lower.endsWith(".jar") ||
+            lower.endsWith(".tar") ||
+            lower.endsWith(".tar.gz") ||
+            lower.endsWith(".tgz")
     }
 
     fun classify(item: FileItem): FileCategory {
@@ -93,15 +121,23 @@ object FormatUtils {
     }
 
     fun isLikelyText(item: FileItem): Boolean {
-        val cat = classify(item)
-        return cat == FileCategory.TEXT_CODE
+        return classify(item) == FileCategory.TEXT_CODE
     }
 
     fun guessMimeType(name: String): String {
         val ext = getExtension(name)
-        if (ext.isEmpty()) return "*/*"
+        if (ext.isEmpty()) return "application/octet-stream"
         if (ext in textExtensions) return "text/plain"
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        return when (ext) {
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mp4", "m4v" -> "video/mp4"
+            "mp3" -> "audio/mpeg"
+            "flac" -> "audio/flac"
+            "ogg", "opus" -> "audio/ogg"
+            "apk" -> "application/vnd.android.package-archive"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        }
     }
 
     fun joinUnixPath(parent: String, child: String): String {
@@ -140,6 +176,11 @@ object FormatUtils {
         return if (stack.isEmpty()) "/" else "/" + stack.joinToString("/")
     }
 
+    fun isPathInsideRoot(rootNormalized: String, candidateNormalized: String): Boolean {
+        if (rootNormalized == "/") return candidateNormalized.startsWith("/")
+        return candidateNormalized == rootNormalized || candidateNormalized.startsWith("$rootNormalized/")
+    }
+
     fun shellQuote(arg: String): String {
         return "'" + arg.replace("'", "'\"'\"'") + "'"
     }
@@ -164,7 +205,7 @@ object FormatUtils {
     fun computeHashes(stream: InputStream): Pair<String, String> {
         val md5 = MessageDigest.getInstance("MD5")
         val sha256 = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(16384)
+        val buffer = ByteArray(32768)
         var read: Int
         while (stream.read(buffer).also { read = it } != -1) {
             md5.update(buffer, 0, read)
