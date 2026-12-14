@@ -18,7 +18,9 @@ private data class PersistedState(
     val settings: AppSettings = AppSettings(),
     val profiles: List<RemoteProfile> = emptyList(),
     val bookmarks: List<Bookmark> = emptyList(),
-    val ftpServerConfig: FtpServerConfig = FtpServerConfig()
+    val ftpServerConfig: FtpServerConfig = FtpServerConfig(),
+    val adbPrivateKeyB64: String = "",
+    val adbPublicKeyB64: String = ""
 )
 
 class AppPreferences(private val context: Context) {
@@ -43,6 +45,9 @@ class AppPreferences(private val context: Context) {
 
     private val _ftpServerConfig = MutableStateFlow(FtpServerConfig())
     val ftpServerConfig: StateFlow<FtpServerConfig> = _ftpServerConfig.asStateFlow()
+
+    private var adbPrivKeyB64: String = ""
+    private var adbPubKeyB64: String = ""
 
     init {
         load()
@@ -79,6 +84,8 @@ class AppPreferences(private val context: Context) {
             _ftpServerConfig.value = state.ftpServerConfig.copy(
                 password = runCatching { CryptoHelper.decrypt(state.ftpServerConfig.password) }.getOrDefault("1234")
             )
+            adbPrivKeyB64 = runCatching { CryptoHelper.decrypt(state.adbPrivateKeyB64) }.getOrDefault("")
+            adbPubKeyB64 = state.adbPublicKeyB64
         }.onFailure {
             _bookmarks.value = defaultBookmarks()
         }
@@ -100,9 +107,24 @@ class AppPreferences(private val context: Context) {
             settings = _settings.value,
             profiles = encryptedProfiles,
             bookmarks = _bookmarks.value,
-            ftpServerConfig = encryptedFtpConfig
+            ftpServerConfig = encryptedFtpConfig,
+            adbPrivateKeyB64 = CryptoHelper.encrypt(adbPrivKeyB64),
+            adbPublicKeyB64 = adbPubKeyB64
         )
         file.writeText(json.encodeToString(state))
+    }
+
+    @Synchronized
+    fun getAdbKeyPairBase64(): Pair<String, String>? {
+        if (adbPrivKeyB64.isBlank() || adbPubKeyB64.isBlank()) return null
+        return adbPrivKeyB64 to adbPubKeyB64
+    }
+
+    @Synchronized
+    fun saveAdbKeyPairBase64(privB64: String, pubB64: String) {
+        adbPrivKeyB64 = privB64
+        adbPubKeyB64 = pubB64
+        saveLocked()
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -123,7 +145,9 @@ class AppPreferences(private val context: Context) {
         saveLocked()
     }
 
-    fun getProfile(id: String): RemoteProfile? = _profiles.value.firstOrNull { it.id == id }
+    fun getProfile(id: String): RemoteProfile? {
+        return _profiles.value.firstOrNull { it.id == id }
+    }
 
     fun addBookmark(bookmark: Bookmark) {
         if (_bookmarks.value.any { it.location == bookmark.location }) return
