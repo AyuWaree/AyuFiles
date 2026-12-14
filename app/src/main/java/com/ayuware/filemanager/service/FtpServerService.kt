@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.ayuware.filemanager.AyuFilesApp
 import com.ayuware.filemanager.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -36,7 +37,7 @@ class FtpServerService : Service() {
         val app = application as AyuFilesApp
         val config = app.container.prefs.ftpServerConfig.value
         createNotificationChannel()
-        val initialNotif = buildNotification("Запуск FTP-сервера...")
+        val initialNotif = buildNotification("Запуск сервера...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -49,12 +50,19 @@ class FtpServerService : Service() {
         collectJob = serviceScope.launch {
             app.container.ftpServer.state.collect { state ->
                 if (!state.isRunning && state.error != null) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 } else if (state.isRunning) {
                     val manager = getSystemService(NotificationManager::class.java)
+                    val urls = if (state.httpUrl.isNotBlank()) {
+                        "${state.serverUrl} • ${state.httpUrl}"
+                    } else {
+                        state.serverUrl
+                    }
+                    val rootPrefix = if (state.useRoot) "[ROOT] " else ""
                     manager.notify(
                         NOTIFICATION_ID,
-                        buildNotification("${state.serverUrl} • Подключений: ${state.activeConnections}")
+                        buildNotification("$rootPrefix$urls • Клиентов: ${state.activeConnections}")
                     )
                 }
             }
@@ -73,10 +81,10 @@ class FtpServerService : Service() {
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Встроенный FTP-сервер",
+            "Встроенный Wi-Fi / ADB сервер",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Уведомление о работе локального FTP-сервера"
+            description = "Уведомление о работе локального FTP и HTTP стриминг-сервера"
         }
         manager.createNotificationChannel(channel)
     }
@@ -97,7 +105,7 @@ class FtpServerService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("AyuFiles FTP-сервер активен")
+            .setContentTitle("AyuFiles Wi-Fi / ADB сервер активен")
             .setContentText(contentText)
             .setOngoing(true)
             .setContentIntent(openIntent)
@@ -106,6 +114,7 @@ class FtpServerService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { (application as AyuFilesApp).container.ftpServer.stop() }
         collectJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
@@ -118,7 +127,7 @@ class FtpServerService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, FtpServerService::class.java)
-            context.startForegroundService(intent)
+            ContextCompat.startForegroundService(context, intent)
         }
 
         fun stop(context: Context) {
