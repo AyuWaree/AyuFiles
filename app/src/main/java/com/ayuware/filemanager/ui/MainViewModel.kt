@@ -426,10 +426,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun getSortedFilteredItems(tab: BrowserTab, items: List<FileItem>, sort: SortConfig): List<FileItem> {
-        val filtered = items.filter { item ->
-            (sort.showHidden || !item.isHidden) &&
-                (tab.searchQuery.isBlank() || item.name.contains(tab.searchQuery, ignoreCase = true))
-        }
+        val filtered = items
+            .distinctBy { it.path }
+            .filter { item ->
+                (sort.showHidden || !item.isHidden) &&
+                    (tab.searchQuery.isBlank() || item.name.contains(tab.searchQuery, ignoreCase = true))
+            }
         val baseComparator = when (sort.field) {
             SortField.NAME -> compareBy<FileItem> { it.name.lowercase(Locale.getDefault()) }
             SortField.SIZE -> compareBy<FileItem> { it.size }.thenBy { it.name.lowercase(Locale.getDefault()) }
